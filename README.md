@@ -1,2 +1,14 @@
-# tab-studio
-AI-powered guitar tablature transcription from YouTube and audio files
+# Tab Studio（仮称）
+
+AIと人間の共同採譜によって、YouTube動画や音声・動画ファイルからギター・ベースのTAB譜作成、耳コピ、演奏練習までを一つで完結させる総合ワークベンチ。
+
+## 設計ドキュメント
+
+現在は実装技術やAIモデルを固定する前の企画・設計フェーズとして、以下のドキュメントを整備している。
+
+- [企画書・コンセプトドキュメント](docs/concept.md) — ビジョン、入力、自動採譜、映像活用、生成モード、編集、練習、出力、継続改善の全体像
+- [技術的難易度マップと4段階ロードマップ](docs/roadmap.md) — 機能別の難易度評価、Phase 1〜4の段階計画、Phase 1から守る設計原則
+- [中核ドメインモデル定義](docs/domain-model.md) — 実装非依存のエンティティ設計（時間同期、シンボル楽譜、候補・確信度、運指レイヤー、編集制約）
+- [Phase 1（MVP）UX・操作要件仕様](docs/mvp-ux-spec.md) — 耳コピ＆練習ワークベンチのユーザーフロー、画面構成、ショートカット・非同期処理要件
+- [実行形態・技術選定の検証ガイド](docs/tech-selection.md) — ローカル／ハイブリッド実行形態比較、YouTube制約整理、コンポーネント別選定基準とPoC計画
+- [Phase 1 技術アーキテクチャ・API契約仕様](docs/architecture.md) — ローカルWeb UI（React/TS）＋分離解析バックエンド（Python/FastAPI）のモノレポ構成、ワイヤ契約、REST/SSE API、エンジン設計
