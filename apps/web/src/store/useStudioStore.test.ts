@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildDemoProject } from './demoProject';
+import { buildManualProject } from './manualProject';
 import { useStudioStore } from './useStudioStore';
 
 function eventById(eventId: string) {
@@ -114,5 +115,58 @@ describe('useStudioStore', () => {
     await useStudioStore.getState().importYouTube('https://www.youtube.com/watch?v=abcdef', {});
     expect(useStudioStore.getState().project).toBeNull();
     expect(useStudioStore.getState().lastError).toMatch(/yt-dlp/);
+  });
+
+  it('steps past the last note and creates a note from a buffered fret', () => {
+    const track = useStudioStore.getState().project?.tracks.find((item) => item.trackId === 'track_guitar');
+    const last = [...(track?.events ?? [])].sort((a, b) => a.onsetTick - b.onsetTick).at(-1);
+    expect(last).toBeTruthy();
+    useStudioStore.getState().selectEvent(last?.eventId ?? '');
+    const origin = useStudioStore.getState().cursorTick;
+    useStudioStore.getState().moveCursor('right');
+    expect(useStudioStore.getState().cursorTick).toBe(origin + 240);
+    expect(useStudioStore.getState().selectedEventId).toBeNull();
+
+    useStudioStore.getState().reset();
+    const manual = buildManualProject({
+      title: '手入力',
+      artist: '',
+      filename: 'take.wav',
+      sourceType: 'AudioFile',
+      sourceUriOrPath: 'take.wav',
+      durationMs: 8000,
+      sampleRate: 44100,
+      hasVideoTrack: false,
+      videoMeta: null,
+      instrumentKind: 'Guitar',
+      stringCount: 6,
+    });
+    useStudioStore.getState().hydrate(manual);
+    useStudioStore.setState({ selectedEventId: null, selectedEventIds: [], cursorTick: 480, cursorStringIndex: 1 });
+    useStudioStore.getState().inputFretDigit(1);
+    expect(useStudioStore.getState().fretBuffer).toBe('1');
+    useStudioStore.getState().commitFretBuffer();
+    const created = useStudioStore.getState().project?.tracks[0]?.events[0];
+    expect(created).toMatchObject({ onsetTick: 480, reviewStatus: 'UserConfirmed', pitchMidi: 65 });
+    const assignment = useStudioStore.getState().project?.tracks[0]?.fingeringLayers.OriginalReproduction.assignments[created?.eventId ?? ''];
+    expect(assignment).toMatchObject({ stringIndex: 1, fret: 1 });
+  });
+
+  it('keeps edits that arrive while a save request is in flight', async () => {
+    const submitted = structuredClone(useStudioStore.getState().project);
+    expect(submitted).toBeTruthy();
+    useStudioStore.setState({ backendOnline: true, dirty: true });
+    let release: (response: Response) => void = () => undefined;
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(() => pending);
+    const saving = useStudioStore.getState().saveProject();
+    useStudioStore.getState().changeFret('evt_suspect', 4);
+    release(new Response(JSON.stringify(submitted), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    await saving;
+    expect(eventById('evt_suspect').event).toMatchObject({ pitchMidi: 68, reviewStatus: 'UserConfirmed' });
+    expect(useStudioStore.getState().dirty).toBe(true);
+    fetchMock.mockRestore();
   });
 });

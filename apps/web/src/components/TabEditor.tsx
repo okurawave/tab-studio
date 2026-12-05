@@ -20,6 +20,8 @@ export function TabEditor() {
   const selectEvent = useStudioStore((state) => state.selectEvent);
   const requestSeek = useStudioStore((state) => state.requestSeek);
   const fretBuffer = useStudioStore((state) => state.fretBuffer);
+  const cursorTick = useStudioStore((state) => state.cursorTick);
+  const cursorStringIndex = useStudioStore((state) => state.cursorStringIndex);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const track = project?.tracks.find((item) => item.trackId === selectedTrackId) ?? project?.tracks[0];
@@ -31,13 +33,15 @@ export function TabEditor() {
     if (!scroller || !project) {
       return;
     }
-    const x = xForTick(playTick, measures);
     const left = scroller.scrollLeft;
     const right = left + scroller.clientWidth;
-    if (x < left + 40 || x > right - 80) {
-      scroller.scrollLeft = Math.max(0, x - scroller.clientWidth * 0.35);
+    const targets = [xForTick(playTick, measures), xForTick(cursorTick, measures)];
+    for (const x of targets) {
+      if (x < left + 40 || x > right - 80) {
+        scroller.scrollLeft = Math.max(0, x - scroller.clientWidth * 0.35);
+      }
     }
-  }, [playTick, project, measures]);
+  }, [playTick, cursorTick, project, measures]);
 
   if (!project || !track) {
     return <section className="flex flex-1 items-center justify-center text-sm text-studio-muted">TAB は解析後、またはトラック追加後に編集できます</section>;
@@ -130,6 +134,17 @@ export function TabEditor() {
               </g>
             );
           })}
+          {selectedEventId ? null : (
+            <rect
+              data-testid="tab-cursor"
+              x={xForTick(cursorTick, measures) - 8}
+              y={HEADER + (Math.max(1, cursorStringIndex) - 1) * STRING_HEIGHT + 6}
+              width="16"
+              height="16"
+              fill="none"
+              stroke="#e0a15a"
+            />
+          )}
           <line x1={xForTick(playTick, measures)} x2={xForTick(playTick, measures)} y1={HEADER - 4} y2={height} stroke="#f4efe6" strokeWidth="1.5" />
         </svg>
       </div>

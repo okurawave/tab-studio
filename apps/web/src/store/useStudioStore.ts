@@ -56,6 +56,7 @@ import {
   isGuitarRole,
   layoutMeasures,
   measureBeatAtMs,
+  msToTick,
   ticksForDuration,
   type DurationKind,
   type StringShiftDirection,
@@ -218,6 +219,7 @@ let demoToken = 0;
 let fretTimer: ReturnType<typeof setTimeout> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let jobSubscription: JobSubscription | null = null;
+let editRevision = 0;
 
 function freshData(): StudioData {
   return {
@@ -339,6 +341,7 @@ function clearFretTimer(): void {
 
 export const useStudioStore = create<StudioState>((set, get) => {
   const queueSave = (): void => {
+    editRevision += 1;
     if (import.meta.env.MODE === 'test') {
       return;
     }
@@ -346,8 +349,22 @@ export const useStudioStore = create<StudioState>((set, get) => {
       clearTimeout(saveTimer);
     }
     saveTimer = setTimeout(() => {
+      saveTimer = null;
       void get().saveProject();
     }, 800);
+  };
+
+  const placeFret = (displayedFret: number): void => {
+    const eventId = get().selectedEventId;
+    if (eventId) {
+      get().changeFret(eventId, displayedFret);
+      return;
+    }
+    const trackId = get().selectedTrackId;
+    if (!trackId) {
+      return;
+    }
+    commit('addNote', '音符を追加', (project) => addEventAt(project, trackId, get().cursorStringIndex, displayedFret, get().cursorTick));
   };
 
   const selectionPatch = (
@@ -778,14 +795,39 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (!project) {
         return;
       }
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
+      const revision = editRevision;
+      const projectId = project.projectId;
       set({ saveStatus: 'saving' });
       writeLocalProject(project);
+      const keepNewerEdits = (): void => {
+        const current = get().project;
+        if (!current || current.projectId !== projectId) {
+          return;
+        }
+        writeLocalProject(current);
+        set({ saveStatus: 'idle' });
+        if (!saveTimer) {
+          queueSave();
+        }
+      };
       if (!get().backendOnline) {
-        set({ saveStatus: 'offline', dirty: false, projectList: readLocalIndex() });
+        if (editRevision === revision) {
+          set({ saveStatus: 'offline', dirty: false, projectList: readLocalIndex() });
+        } else {
+          keepNewerEdits();
+        }
         return;
       }
       try {
         const saved = await saveProjectRequest(project);
+        if (editRevision !== revision || get().project?.projectId !== projectId) {
+          keepNewerEdits();
+          return;
+        }
         writeLocalProject(saved);
         set({ project: saved, saveStatus: 'saved', dirty: false, projectList: readLocalIndex() });
       } catch (error) {
@@ -1046,12 +1088,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
       let stringIndex = get().cursorStringIndex;
       if (direction === 'left' || direction === 'right') {
         const step = project.timelineSync.ppq / 2;
-        if (times.length === 0) {
-          tick = Math.max(0, tick + (direction === 'right' ? step : -step));
-        } else if (direction === 'right') {
-          tick = times.find((value) => value > tick) ?? times[times.length - 1] ?? tick;
+        const endTick = Math.max(step, msToTick(project.mediaAsset.durationMs, project.timelineSync));
+        if (direction === 'right') {
+          tick = times.find((value) => value > tick + 0.5) ?? Math.min(endTick, tick + step);
         } else {
-          tick = [...times].reverse().find((value) => value < tick) ?? times[0] ?? tick;
+          tick = [...times].reverse().find((value) => value < tick - 0.5) ?? Math.max(0, tick - step);
         }
       } else if (direction === 'up') {
         stringIndex = Math.max(1, stringIndex - 1);
@@ -1082,17 +1123,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
       clearFretTimer();
       set({ fretBuffer: '' });
-      const value = Number(next);
-      const eventId = get().selectedEventId;
-      if (eventId) {
-        get().changeFret(eventId, value);
-        return;
-      }
-      const trackId = get().selectedTrackId;
-      if (!trackId) {
-        return;
-      }
-      commit('addNote', '音符を追加', (project) => addEventAt(project, trackId, get().cursorStringIndex, value, get().cursorTick));
+      placeFret(Number(next));
     },
     commitFretBuffer: () => {
       const buffer = get().fretBuffer;
@@ -1100,11 +1131,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         return;
       }
       set({ fretBuffer: '' });
-      const value = Number(buffer);
-      const eventId = get().selectedEventId;
-      if (eventId) {
-        get().changeFret(eventId, value);
-      }
+      placeFret(Number(buffer));
     },
     changeFret: (eventId, displayedFret) => {
       const ok = commit('changeFret', 'フレットを変更', (project) =>

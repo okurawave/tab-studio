@@ -164,6 +164,28 @@ export class AudioEngine {
     this.transpose = practice.transposeSemitones;
   }
 
+  private adoptPractice(project: Project, now: number): void {
+    const nextRate = project.practiceState.playbackRate > 0 ? project.practiceState.playbackRate : 1;
+    const nextTranspose = project.practiceState.transposeSemitones;
+    if (nextRate === this.rate && nextTranspose === this.transpose) {
+      return;
+    }
+    const projectMs = this.audioArmed ? this.projectMsAt(now) : this.anchorProjectMs;
+    this.anchorProjectMs = projectMs;
+    this.anchorClockSec = now;
+    this.rate = nextRate;
+    this.transpose = nextTranspose;
+    this.loopGeneration += 1;
+    this.scheduledNotes.clear();
+    this.grainCursor.clear();
+    this.metronomeUntilMs = projectMs;
+    this.stopVoices();
+    if (this.audioArmed) {
+      this.rebuildGains(project);
+      this.refill(project, projectMs);
+    }
+  }
+
   private ensureContext(): AudioContext | null {
     if (this.context && this.context.state !== 'closed') {
       return this.context;
@@ -215,8 +237,8 @@ export class AudioEngine {
       this.pause();
       return;
     }
-    this.capturePractice(project.practiceState);
     const now = this.clock();
+    this.adoptPractice(project, now);
     if (this.countInEndsAt !== null && now >= this.countInEndsAt) {
       this.countInEndsAt = null;
       this.audioArmed = true;
