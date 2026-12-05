@@ -114,6 +114,76 @@ def test_gp5_header_and_optional_round_trip() -> None:
     assert any(fret == 0 for _string, fret in notes)
 
 
+def _parse_gp5(data: bytes):
+    if guitarpro is None:
+        pytest.skip("PyGuitarPro is not installed")
+    return guitarpro.parse(io.BytesIO(data))
+
+
+def _event(track_id: str, event_id: str, onset_tick: int, duration_tick: int, pitch: int) -> MusicalEvent:
+    return MusicalEvent(
+        event_id=event_id,
+        track_id=track_id,
+        onset_ms=onset_tick / 480 * 500,
+        duration_ms=duration_tick / 480 * 500,
+        onset_tick=onset_tick,
+        duration_tick=duration_tick,
+        pitch_midi=pitch,
+        velocity=100,
+        confidence=0.9,
+    )
+
+
+def test_gp5_keeps_short_notes_and_the_partial_measure() -> None:
+    project = make_project(
+        title="Partial",
+        artist="",
+        source_type=SourceType.AUDIO_FILE,
+        source_uri_or_path="media/audio.wav",
+        original_filename="partial.wav",
+        duration_ms=3000,
+        sample_rate=44100,
+    )
+    project.timeline_sync.ppq = 480
+    project.timeline_sync.tempo_map = [TempoPoint(real_time_ms=0, musical_tick=0, bpm=120)]
+    project.timeline_sync.time_signature_map = [TimeSignaturePoint(measure_index=0, numerator=4, denominator=4)]
+    track = project.tracks[0]
+    track.events = [
+        _event(track.track_id, "short", 0, 120, 40),
+        _event(track.track_id, "late", 2400, 120, 67),
+        _event(track.track_id, "held", 1680, 480, 69),
+    ]
+    song = _parse_gp5(export_gp5(project))
+    measures = song.tracks[0].measures
+    assert len(measures) == 2
+    first_beats = measures[0].voices[0].beats
+    assert first_beats[0].duration.value == 16
+    assert first_beats[0].notes
+    assert any(not beat.notes for beat in first_beats[1:])
+    late = [
+        note
+        for beat in measures[1].voices[0].beats
+        for note in beat.notes
+        if note.type != guitarpro.models.NoteType.tie
+    ]
+    assert late
+    tied = [
+        note
+        for beat in measures[1].voices[0].beats
+        for note in beat.notes
+        if note.type == guitarpro.models.NoteType.tie
+    ]
+    assert tied
+    assert measures[1].voices[0].beats[0].duration.value == 8
+    previous = [
+        note
+        for beat in measures[0].voices[0].beats
+        for note in beat.notes
+        if note.string == tied[0].string
+    ]
+    assert previous[-1].value == 5
+
+
 def test_empty_project_still_exports_gp5() -> None:
     project = make_project(
         title="Empty",

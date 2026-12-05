@@ -56,6 +56,28 @@ def test_atomic_write_replaces_without_leaving_a_temp_file(tmp_path) -> None:
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_original_media_stays_inside_the_project(tmp_path) -> None:
+    repo = ProjectRepository(tmp_path / "data")
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+    outside = repo.data_dir.parent / "outside.txt"
+    outside.write_text("outside", encoding="utf-8")
+    project = _sample("Safe")
+    repo.ensure_layout(project.project_id)
+    audio = repo.audio_path(project.project_id)
+    audio.write_bytes(b"RIFFSAFE")
+    project.media_asset.source_uri_or_path = str(secret)
+    assert repo.original_media_path(project) == audio
+    project.media_asset.source_uri_or_path = "../../secret.txt"
+    assert repo.original_media_path(project) == audio
+    project.media_asset.source_uri_or_path = "../../../outside.txt"
+    assert repo.original_media_path(project) == audio
+    project.media_asset.source_uri_or_path = "media/audio.wav"
+    assert repo.original_media_path(project) == audio
+    assert repo.resolve_within_project(project.project_id, "/etc/passwd") is None
+    assert repo.resolve_within_project(project.project_id, "media/audio.wav") == audio.resolve()
+
+
 def test_path_ids_are_rejected(tmp_path) -> None:
     repo = ProjectRepository(tmp_path)
     try:

@@ -151,11 +151,12 @@ def get_project(project_id: str, request: Request) -> Project:
 @router.put("/{project_id}", response_model=Project)
 def update_project(project_id: str, body: Project, request: Request) -> Project:
     repo = get_repo(request)
-    load_project(repo, project_id)
     if body.project_id != project_id:
         raise HTTPException(status_code=422, detail="projectId in the body must match the URL.")
-    body.updated_at = utcnow()
     with repo.lock(project_id):
+        stored = load_project(repo, project_id)
+        _keep_server_media_path(repo, stored, body)
+        body.updated_at = utcnow()
         return repo.save(body)
 
 
@@ -169,6 +170,20 @@ def delete_project(project_id: str, request: Request) -> DeletedResponse:
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return DeletedResponse(deleted=True, project_id=project_id)
+
+
+def _keep_server_media_path(repo, stored: Project, body: Project) -> None:
+    """Ignore a client path that would point the media endpoint outside this project."""
+    submitted = body.media_asset.source_uri_or_path
+    stored_path = stored.media_asset.source_uri_or_path
+    submitted_url = submitted.startswith(("http://", "https://"))
+    stored_url = stored_path.startswith(("http://", "https://"))
+    if submitted_url:
+        if not stored_url:
+            body.media_asset.source_uri_or_path = stored_path
+        return
+    if repo.resolve_within_project(body.project_id, submitted) is None:
+        body.media_asset.source_uri_or_path = stored_path
 
 
 def _project_from_source(

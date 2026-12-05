@@ -8,6 +8,7 @@ then two voices of beats with string/fret notes.
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass, field
 
@@ -24,6 +25,7 @@ class _Note:
     fret: int
     velocity: int
     dead: bool = False
+    tie: bool = False
 
 
 @dataclass
@@ -283,9 +285,14 @@ def _write_beat(writer: _Writer, beat: _Beat) -> None:
     for note in sorted(notes, key=lambda item: item.string):
         note_flags = 0x20 | 0x10
         writer.byte(note_flags)
-        writer.byte(3 if note.dead else 1)
+        if note.tie:
+            writer.byte(2)
+        elif note.dead:
+            writer.byte(3)
+        else:
+            writer.byte(1)
         writer.signed(_pack_velocity(note.velocity))
-        writer.signed(note.fret)
+        writer.signed(0 if note.tie else note.fret)
         writer.byte(0)
     writer.short(0)
 
@@ -310,10 +317,20 @@ def _channels_for(tracks: list[Track]) -> list[dict[str, int]]:
 
 
 def _measure_count(project: Project, bpm: int, numerator: int, denominator: int) -> int:
+    """Cover the audio after the beat origin and every note, including a partial last bar."""
+    ppq = project.timeline_sync.ppq or 480
     beat_ms = 60000.0 / max(bpm, 1)
-    measure_ms = beat_ms * numerator * (4 / denominator)
-    duration = max(float(project.media_asset.duration_ms), measure_ms)
-    return max(1, int((duration + measure_ms * 0.01) // measure_ms) or 1)
+    origin = project.timeline_sync.tempo_map[0].real_time_ms if project.timeline_sync.tempo_map else 0.0
+    audio_span = max(0.0, float(project.media_asset.duration_ms) - float(origin))
+    audio_ticks = audio_span / beat_ms * ppq
+    last_tick = audio_ticks
+    for track in project.tracks:
+        for event in track.events:
+            last_tick = max(last_tick, float(event.onset_tick) + max(float(event.duration_tick), 0.0))
+    ticks_per_measure = ppq * max(numerator, 1) * 4 / max(denominator, 1)
+    if last_tick <= 1e-6 or ticks_per_measure <= 0:
+        return 1
+    return max(1, math.ceil((last_tick - 1e-6) / ticks_per_measure))
 
 
 def _signature_by_measure(
@@ -332,40 +349,95 @@ def _signature_by_measure(
 def _measure_grid(project: Project, track: Track, measure_count: int, signatures: list[tuple[int, int]]) -> list[list[_Beat]]:
     sync = project.timeline_sync
     ppq = sync.ppq or 480
-    measures: list[list[_Beat]] = []
+    sixteenth = max(1, int(round(ppq / 4)))
     layer = track.fingering_layers.get(track.active_generation_mode) or track.fingering_layers.get(
         TabGenerationMode.OPTIMIZED_FINGERING
     )
-    for measure_index, (numerator, denominator) in enumerate(signatures):
-        ticks_per_measure = int(round(ppq * numerator * 4 / denominator))
-        sixteenth = max(1, int(round(ppq / 4)))
-        slots = max(1, int(round(ticks_per_measure / sixteenth)))
-        occupied: dict[int, list[_Note]] = {}
-        for event in track.events:
-            slot = int(round((event.onset_tick - measure_index * ticks_per_measure) / sixteenth))
-            if slot < 0 or slot >= slots:
+    boundaries = [0]
+    for numerator, denominator in signatures:
+        boundaries.append(boundaries[-1] + int(round(ppq * numerator * 4 / denominator)))
+    notes = _quantize_notes(track, layer, sixteenth)
+    measures: list[list[_Beat]] = []
+    for measure_index in range(measure_count):
+        start = boundaries[measure_index]
+        end = boundaries[measure_index + 1]
+        slots = max(1, (end - start) // sixteenth)
+        pending: dict[int, list[tuple[int, _Note]]] = {}
+        for note_start, note_end, note in notes:
+            if note_end <= start or note_start >= end:
                 continue
-            note = _note_for_event(track, event, layer)
-            if note is None:
+            fragment_start = max(note_start, start)
+            fragment_end = min(note_end, end)
+            slot = (fragment_start - start) // sixteenth
+            length = max(1, (fragment_end - fragment_start) // sixteenth)
+            piece = _Note(note.string, note.fret, note.velocity, note.dead, tie=note_start < start)
+            bucket = pending.setdefault(slot, [])
+            if any(existing.string == piece.string for _length, existing in bucket):
                 continue
-            bucket = occupied.setdefault(slot, [])
-            if any(existing.string == note.string for existing in bucket):
-                continue
-            bucket.append(note)
-        beats: list[_Beat] = []
-        cursor = 0
-        while cursor < slots:
-            if cursor in occupied:
-                nxt = min([index for index in occupied if index > cursor], default=slots)
-                length, value, dotted = _fit_duration(nxt - cursor)
-                beats.append(_Beat(duration_value=value, dotted=dotted, rest=False, notes=occupied[cursor]))
-            else:
-                nxt = min([index for index in occupied if index > cursor], default=slots)
-                length, value, dotted = _fit_duration(nxt - cursor)
-                beats.append(_Beat(duration_value=value, dotted=dotted, rest=True))
-            cursor += length
-        measures.append(beats or [_Beat(duration_value=1, dotted=False, rest=True)])
+            bucket.append((length, piece))
+        measures.append(_beats_for_measure(slots, pending))
     return measures
+
+
+def _quantize_notes(track: Track, layer, sixteenth: int) -> list[tuple[int, int, _Note]]:
+    """Snap each note to the sixteenth grid and stop it when the next attack begins."""
+    rough: list[tuple[int, int, _Note]] = []
+    for event in track.events:
+        note = _note_for_event(track, event, layer)
+        if note is None:
+            continue
+        start = int(round(event.onset_tick / sixteenth)) * sixteenth
+        end = int(round((event.onset_tick + max(event.duration_tick, 1)) / sixteenth)) * sixteenth
+        if end <= start:
+            end = start + sixteenth
+        if end <= 0:
+            continue
+        rough.append((max(0, start), end, note))
+    rough.sort(key=lambda item: (item[0], item[2].string, item[2].fret))
+    clipped: list[tuple[int, int, _Note]] = []
+    for index, (start, end, note) in enumerate(rough):
+        for later_start, _later_end, _later_note in rough[index + 1 :]:
+            if later_start <= start:
+                continue
+            if later_start < end:
+                end = later_start
+            break
+        if end <= start:
+            end = start + sixteenth
+        clipped.append((start, end, note))
+    return clipped
+
+
+def _beats_for_measure(slots: int, pending: dict[int, list[tuple[int, _Note]]]) -> list[_Beat]:
+    beats: list[_Beat] = []
+    cursor = 0
+    while cursor < slots:
+        if cursor not in pending:
+            nxt = min((slot for slot in pending if slot > cursor), default=slots)
+            used, value, dotted = _fit_duration(nxt - cursor)
+            beats.append(_Beat(duration_value=value, dotted=dotted, rest=True))
+            cursor += used
+            continue
+        chord = pending.pop(cursor)
+        unique: list[tuple[int, _Note]] = []
+        seen: set[int] = set()
+        for length, note in chord:
+            if note.string in seen:
+                continue
+            seen.add(note.string)
+            unique.append((length, note))
+        nxt = min((slot for slot in pending if slot > cursor), default=slots)
+        span = min(nxt - cursor, slots - cursor, min(length for length, _note in unique))
+        used, value, dotted = _fit_duration(max(1, span))
+        beats.append(_Beat(duration_value=value, dotted=dotted, rest=False, notes=[note for _length, note in unique]))
+        for length, note in unique:
+            remain = length - used
+            if remain <= 0:
+                continue
+            continuation = _Note(note.string, note.fret, note.velocity, note.dead, tie=True)
+            pending.setdefault(cursor + used, []).append((remain, continuation))
+        cursor += used
+    return beats or [_Beat(duration_value=1, dotted=False, rest=True)]
 
 
 def _note_for_event(track: Track, event, layer) -> _Note | None:

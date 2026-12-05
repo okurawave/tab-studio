@@ -48,14 +48,30 @@ class ProjectRepository:
         return self.project_dir(project_id) / "cache"
 
     def original_media_path(self, project: Project) -> Path:
-        root = self.project_dir(project.project_id)
+        """Return the uploaded file when it stays inside this project directory."""
+        fallback = self.audio_path(project.project_id)
         relative = project.media_asset.source_uri_or_path
         if relative.startswith("http://") or relative.startswith("https://"):
-            return self.audio_path(project.project_id)
-        candidate = root / relative
-        if candidate.is_file():
+            return fallback
+        candidate = self.resolve_within_project(project.project_id, relative)
+        if candidate is not None and candidate.is_file():
             return candidate
-        return self.audio_path(project.project_id)
+        return fallback
+
+    def resolve_within_project(self, project_id: str, relative: str) -> Path | None:
+        """Resolve a client path only when it cannot leave the project directory."""
+        if not relative or relative.startswith(("http://", "https://")):
+            return None
+        root = self.project_dir(project_id).resolve()
+        candidate = Path(relative)
+        if candidate.is_absolute():
+            return None
+        resolved = (root / candidate).resolve()
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            return None
+        return resolved
 
     def ensure_layout(self, project_id: str) -> Path:
         root = self.project_dir(project_id)

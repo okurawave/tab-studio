@@ -35,6 +35,33 @@ def test_youtube_validation(client) -> None:
         assert unavailable.json()["detail"]
 
 
+def test_original_media_rejects_paths_outside_the_project(client, tmp_path) -> None:
+    secret = tmp_path / "secret.txt"
+    secret.write_text("top-secret", encoding="utf-8")
+    source = tmp_path / "tone.wav"
+    _tone_wav(source)
+    with source.open("rb") as handle:
+        created = client.post(
+            "/api/v1/projects/import/file",
+            files={"file": ("tone.wav", handle, "audio/wav")},
+            data={"title": "Tone"},
+        )
+    assert created.status_code == 201, created.text
+    project = created.json()["project"]
+    project_id = project["projectId"]
+    job = wait_for_job(client, project_id, created.json()["job"]["jobId"])
+    assert job["status"] == "Completed"
+    stored_path = project["mediaAsset"]["sourceUriOrPath"]
+    project["mediaAsset"]["sourceUriOrPath"] = str(secret)
+    saved = client.put(f"/api/v1/projects/{project_id}", json=project)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["mediaAsset"]["sourceUriOrPath"] == stored_path
+    media = client.get(f"/api/v1/projects/{project_id}/media/original")
+    assert media.status_code == 200
+    assert media.content.startswith(b"RIFF")
+    assert b"top-secret" not in media.content
+
+
 def test_empty_upload_is_rejected(client) -> None:
     response = client.post(
         "/api/v1/projects/import/file",
