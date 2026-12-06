@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { exportAudio, subscribeJobEvents } from './client';
+import { exportAudio, importProjectFile, subscribeJobEvents } from './client';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -123,5 +123,30 @@ describe('job event stream', () => {
     source.onerror?.();
     expect(errors).toEqual(['進捗ストリームが切断されました']);
     expect(source.readyState).toBe(FakeEventSource.CLOSED);
+  });
+});
+
+describe('backend selection upload fields', () => {
+  it('appends transcriptionBackend and separationBackend to multipart form data', async () => {
+    const captured: FormData[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      if (init?.body instanceof FormData) {
+        captured.push(init.body);
+      }
+      return new Response(JSON.stringify({ project: {}, job: {} }), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+    const file = new File([new Uint8Array([1, 2, 3])], 'riff.wav', { type: 'audio/wav' });
+    await importProjectFile(file, {
+      title: 'Riff',
+      transcriptionBackend: 'basic-pitch-onnx',
+      separationBackend: 'dsp',
+    });
+    const body = captured[0];
+    expect(body).toBeDefined();
+    expect(body?.get('transcriptionBackend')).toBe('basic-pitch-onnx');
+    expect(body?.get('separationBackend')).toBe('dsp');
   });
 });

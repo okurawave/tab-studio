@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import shutil
 from types import ModuleType
 
@@ -23,10 +24,6 @@ def command_available(name: str) -> bool:
 
 
 def capability_flags() -> dict[str, bool]:
-    return {
-        "demucs": module_available("demucs"),
-        "basicPitch": module_available("basic_pitch"),
-        "librosa": module_available("librosa"),
-        "ytDlp": module_available("yt_dlp"),
-        "ffmpeg": command_available("ffmpeg"),
-    }
+    from app.engines.ml_health import collect_ml_runtime_health
+
+    return collect_ml_runtime_health().capabilities

@@ -79,6 +79,18 @@ export type ExportAudioMode = 'stem' | 'backing_no_guitar' | 'custom_mix';
 
 export type ExportAudioFormat = 'wav' | 'mp3';
 
+export type TranscriptionBackend = 'auto' | 'basic-pitch-onnx' | 'dsp';
+
+export type SeparationBackend = 'auto' | 'demucs' | 'dsp';
+
+export interface AnalysisMetadata {
+  requestedBackends: Record<string, string>;
+  activeBackends: Record<string, string>;
+  fallbackUsed: boolean;
+  fallbackReasons: string[];
+  warnings: string[];
+}
+
 export interface VideoMeta {
   width: number;
   height: number;
@@ -281,12 +293,15 @@ export interface Project {
   constraints: UserConstraint[];
   editHistory: EditOperation[];
   practiceState: PracticeState;
+  analysisMetadata?: AnalysisMetadata | null;
 }
 
 export interface StageResult {
   status: JobStatus;
   durationMs: number | null;
   engineName: string | null;
+  fallbackUsed?: boolean;
+  fallbackReason?: string | null;
 }
 
 export interface AnalysisJob {
@@ -299,6 +314,10 @@ export interface AnalysisJob {
   warnings: string[];
   error: string | null;
   stageResults: Record<string, StageResult>;
+  requestedBackends?: Record<string, string>;
+  activeBackends?: Record<string, string>;
+  fallbackUsed?: boolean;
+  fallbackReasons?: string[];
 }
 
 export interface Capabilities {
@@ -309,10 +328,48 @@ export interface Capabilities {
   ffmpeg: boolean;
 }
 
+export interface TranscriptionBackendHealth {
+  backend: string;
+  packageAvailable: boolean;
+  onnxModelReady: boolean;
+  modelLoaded: boolean;
+  inferenceVerified: boolean;
+  modelPath: string | null;
+  device: string;
+  reason: string | null;
+}
+
+export interface SeparationBackendHealth {
+  backend: string;
+  packageAvailable: boolean;
+  modelReady: boolean;
+  inferenceVerified: boolean;
+  device: string;
+  reason: string | null;
+}
+
+export interface RhythmBackendHealth {
+  backend: string;
+  packageAvailable: boolean;
+  reason: string | null;
+}
+
+export interface MlRuntimeHealth {
+  device: string;
+  onnxRuntimeAvailable: boolean;
+  onnxProviders: string[];
+  defaultTranscriptionBackend: TranscriptionBackend;
+  defaultSeparationBackend: SeparationBackend;
+  transcription: TranscriptionBackendHealth;
+  separation: SeparationBackendHealth;
+  rhythm: RhythmBackendHealth;
+}
+
 export interface HealthResponse {
   status: 'ok';
   version: string;
   capabilities: Capabilities;
+  mlRuntime?: MlRuntimeHealth;
 }
 
 export interface ProjectSummary {
@@ -361,6 +418,8 @@ export interface ImportFileFields {
   artist?: string;
   instrumentKind?: InstrumentKind;
   stringCount?: number;
+  transcriptionBackend?: TranscriptionBackend;
+  separationBackend?: SeparationBackend;
 }
 
 export interface ImportYouTubeRequest {
@@ -369,11 +428,15 @@ export interface ImportYouTubeRequest {
   artist?: string;
   instrumentKind?: InstrumentKind;
   stringCount?: number;
+  transcriptionBackend?: TranscriptionBackend;
+  separationBackend?: SeparationBackend;
 }
 
 export interface CreateDemoRequest {
   title?: string;
   instrumentKind?: InstrumentKind;
+  transcriptionBackend?: TranscriptionBackend;
+  separationBackend?: SeparationBackend;
 }
 
 export interface PeaksResponse {

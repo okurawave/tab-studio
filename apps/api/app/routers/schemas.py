@@ -12,10 +12,12 @@ from app.domain.models import (
     InstrumentKind,
     InstrumentProfile,
     Project,
+    SeparationBackend,
     SourceType,
     TabGenerationMode,
     TimelineSync,
     Track,
+    TranscriptionBackend,
     UserConstraint,
 )
 
@@ -28,10 +30,48 @@ class HealthCapabilities(CamelModel):
     ffmpeg: bool
 
 
+class TranscriptionBackendHealth(CamelModel):
+    backend: str
+    package_available: bool
+    onnx_model_ready: bool
+    model_loaded: bool
+    inference_verified: bool
+    model_path: str | None = None
+    device: str
+    reason: str | None = None
+
+
+class SeparationBackendHealth(CamelModel):
+    backend: str
+    package_available: bool
+    model_ready: bool
+    inference_verified: bool
+    device: str
+    reason: str | None = None
+
+
+class RhythmBackendHealth(CamelModel):
+    backend: str
+    package_available: bool
+    reason: str | None = None
+
+
+class MlRuntimeHealth(CamelModel):
+    device: str
+    onnx_runtime_available: bool
+    onnx_providers: list[str] = Field(default_factory=list)
+    default_transcription_backend: str
+    default_separation_backend: str
+    transcription: TranscriptionBackendHealth
+    separation: SeparationBackendHealth
+    rhythm: RhythmBackendHealth
+
+
 class HealthResponse(CamelModel):
     status: str
     version: str
     capabilities: HealthCapabilities
+    ml_runtime: MlRuntimeHealth
 
 
 class ProjectSummary(CamelModel):
@@ -56,6 +96,8 @@ class ProjectJobResponse(CamelModel):
 class DemoCreate(CamelModel):
     title: str | None = None
     instrument_kind: InstrumentKind | None = None
+    transcription_backend: TranscriptionBackend | None = None
+    separation_backend: SeparationBackend | None = None
 
 
 class YouTubeImport(CamelModel):
@@ -64,6 +106,8 @@ class YouTubeImport(CamelModel):
     artist: str | None = None
     instrument_kind: InstrumentKind | None = None
     string_count: int | None = Field(default=None, ge=4, le=8)
+    transcription_backend: TranscriptionBackend | None = None
+    separation_backend: SeparationBackend | None = None
 
 
 class TimeSignatureBody(CamelModel):
