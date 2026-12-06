@@ -20,6 +20,9 @@ def test_health_and_cors(client) -> None:
     assert body["status"] == "ok"
     assert set(body["capabilities"]) == {"demucs", "basicPitch", "librosa", "ytDlp", "ffmpeg"}
     assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    exposed = {item.strip() for item in response.headers["access-control-expose-headers"].split(",")}
+    assert {"Content-Disposition", "X-Export-Fallback", "X-Export-Format"} <= exposed
+    assert "X-Requested-Format" not in exposed
 
 
 def test_youtube_validation(client) -> None:
@@ -96,7 +99,7 @@ def test_file_import_range_and_short_analysis(client, tmp_path) -> None:
     assert original.headers["accept-ranges"] == "bytes"
 
 
-def test_demo_pipeline_exports_and_edits(client) -> None:
+def test_demo_pipeline_exports_and_edits(client, monkeypatch) -> None:
     created = client.post("/api/v1/projects/demo", json={"title": "Demo Groove", "instrumentKind": "Guitar"})
     assert created.status_code == 201, created.text
     payload = created.json()
@@ -210,6 +213,8 @@ def test_demo_pipeline_exports_and_edits(client) -> None:
     )
     assert mix.status_code == 200, mix.text
     assert mix.content[:4] == b"RIFF"
+    assert mix.headers["x-export-format"] == "wav"
+    assert mix.headers.get("x-export-fallback") is None
     mp3 = client.post(
         f"/api/v1/projects/{project_id}/export/audio",
         json={"mode": "custom_mix", "format": "mp3", "stemGains": {stem_id: 1.0}},
@@ -217,9 +222,26 @@ def test_demo_pipeline_exports_and_edits(client) -> None:
     assert mp3.status_code == 200
     if mp3.headers.get("x-export-fallback") == "wav":
         assert mp3.content[:4] == b"RIFF"
-        assert mp3.headers["x-requested-format"] == "mp3"
+        assert mp3.headers["x-export-format"] == "wav"
+        assert mp3.headers["content-type"].startswith("audio/wav")
     else:
         assert mp3.headers["content-type"].startswith("audio/mpeg")
+        assert mp3.headers["x-export-format"] == "mp3"
+        assert mp3.headers.get("x-export-fallback") is None
+    monkeypatch.setattr("app.exporters.audio.ffmpeg_available", lambda: False)
+    fallback = client.post(
+        f"/api/v1/projects/{project_id}/export/audio",
+        json={"mode": "backing_no_guitar", "format": "mp3"},
+        headers={"Origin": "http://127.0.0.1:5173"},
+    )
+    assert fallback.status_code == 200, fallback.text
+    assert fallback.content[:4] == b"RIFF"
+    assert fallback.headers["content-type"].startswith("audio/wav")
+    assert fallback.headers["x-export-fallback"] == "wav"
+    assert fallback.headers["x-export-format"] == "wav"
+    assert fallback.headers["content-disposition"].endswith('.wav"') or ".wav" in fallback.headers["content-disposition"]
+    exposed = {item.strip() for item in fallback.headers["access-control-expose-headers"].split(",")}
+    assert {"Content-Disposition", "X-Export-Fallback", "X-Export-Format"} <= exposed
     bundle = client.get(f"/api/v1/projects/{project_id}/export/project")
     assert bundle.status_code == 200
     assert bundle.json()["trainingDataConsent"] is False

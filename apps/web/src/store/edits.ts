@@ -58,12 +58,17 @@ function confirmEvent(event: MusicalEvent, patch: Partial<MusicalEvent> = {}): M
 }
 
 function activeAssignment(track: Track, eventId: string): FingeringAssignment | undefined {
-  return track.fingeringLayers[track.activeGenerationMode].assignments[eventId];
+  return track.fingeringLayers[track.activeGenerationMode]?.assignments[eventId];
 }
 
 function writeAssignment(track: Track, assignment: FingeringAssignment): Track {
   const mode = track.activeGenerationMode;
-  const layer = track.fingeringLayers[mode];
+  const layer = track.fingeringLayers[mode] ?? {
+    layerId: createId('layer'),
+    trackId: track.trackId,
+    mode,
+    assignments: {},
+  };
   return {
     ...track,
     fingeringLayers: {
@@ -266,6 +271,9 @@ function removeEventFromTrack(track: Track, eventId: string): Track {
   const fingeringLayers = { ...track.fingeringLayers };
   for (const mode of TAB_GENERATION_MODES) {
     const layer = fingeringLayers[mode];
+    if (!layer) {
+      continue;
+    }
     const assignments = { ...layer.assignments };
     delete assignments[eventId];
     fingeringLayers[mode] = { ...layer, assignments };

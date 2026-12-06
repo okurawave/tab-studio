@@ -17,7 +17,7 @@ pip install -e ".[dev]"
 pip install -e ".[ml,dev]"
 ```
 
-ffmpeg は動画音声の抽出と MP3 エンコードに使います。未導入でも WAV の取り込み、解析、書き出しは動作し、MP3 要求時は `X-Export-Fallback: wav` を付けて WAV を返します。
+ffmpeg は動画音声の抽出と MP3 エンコードに使います。未導入でも WAV の取り込み、解析、書き出しは動作し、MP3 要求時は `X-Export-Fallback: wav` と `X-Export-Format: wav` を付けて WAV を返します。エンコードできた場合は `X-Export-Format: mp3` だけを返します。
 
 ## 起動
 

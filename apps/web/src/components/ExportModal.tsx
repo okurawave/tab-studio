@@ -10,6 +10,7 @@ export function ExportModal() {
   const exportMidiFile = useStudioStore((state) => state.exportMidiFile);
   const exportAudioFile = useStudioStore((state) => state.exportAudioFile);
   const exportJsonFile = useStudioStore((state) => state.exportJsonFile);
+  const lastError = useStudioStore((state) => state.lastError);
   const [format, setFormat] = useState<ExportAudioFormat>('wav');
   const [mode, setMode] = useState<ExportAudioMode>('backing_no_guitar');
   const [stemId, setStemId] = useState(project?.stems[0]?.stemId ?? '');
@@ -26,6 +27,11 @@ export function ExportModal() {
             閉じる
           </button>
         </div>
+        {lastError ? (
+          <p role="status" data-testid="export-notice" className="mb-3 rounded-lg border border-studio-warn/40 bg-studio-warn/10 px-3 py-2 text-sm">
+            {lastError}
+          </p>
+        ) : null}
         <div className="grid gap-2">
           <button type="button" className="rounded-lg border border-studio-line px-3 py-2 text-left" onClick={() => void exportGp5File()}>
             Guitar Pro (.gp5)

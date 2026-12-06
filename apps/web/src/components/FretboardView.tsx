@@ -31,7 +31,7 @@ export function FretboardView() {
     return <section className="flex flex-1 items-center justify-center text-sm text-studio-muted">指板はトラック作成後に表示されます</section>;
   }
   const profile = track.instrumentProfile;
-  const layer = track.fingeringLayers[track.activeGenerationMode];
+  const assignments = track.fingeringLayers[track.activeGenerationMode]?.assignments;
   const transpose = project.practiceState.transposeSemitones;
   const height = 196;
   const sounding = track.events.filter((event) => playheadMs >= event.onsetMs && playheadMs < event.onsetMs + event.durationMs);
@@ -98,7 +98,7 @@ export function FretboardView() {
           />
         ) : null}
         {upcoming.map((event) => {
-          const position = resolveDisplayPosition(event.pitchMidi, layer.assignments[event.eventId], profile, transpose);
+          const position = resolveDisplayPosition(event.pitchMidi, assignments?.[event.eventId], profile, transpose);
           if (!position) {
             return null;
           }
@@ -116,7 +116,7 @@ export function FretboardView() {
           );
         })}
         {sounding.map((event) => {
-          const position = resolveDisplayPosition(event.pitchMidi, layer.assignments[event.eventId], profile, transpose);
+          const position = resolveDisplayPosition(event.pitchMidi, assignments?.[event.eventId], profile, transpose);
           if (!position) {
             return null;
           }

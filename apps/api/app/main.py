@@ -41,10 +41,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         expose_headers=[
             "Accept-Ranges",
             "Content-Range",
-            "Content-Disposition",
             "Content-Length",
+            "Content-Disposition",
             "X-Export-Fallback",
-            "X-Requested-Format",
+            "X-Export-Format",
         ],
     )
     app.include_router(api_router, prefix=settings.api_prefix)

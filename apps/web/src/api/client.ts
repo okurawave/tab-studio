@@ -91,7 +91,41 @@ export async function requestJson<T>(path: string, init?: RequestInit): Promise<
   return parseJson<T>(response);
 }
 
-export async function requestBlob(path: string, init?: RequestInit): Promise<{ blob: Blob; filename: string; contentType: string }> {
+export type ExportFormatHeader = 'wav' | 'mp3';
+
+export interface DownloadResult {
+  blob: Blob;
+  filename: string;
+  contentType: string;
+  exportFormat: ExportFormatHeader | null;
+  exportFallback: ExportFormatHeader | null;
+}
+
+function filenameFromDisposition(disposition: string): string {
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  if (encoded?.[1]) {
+    try {
+      return decodeURIComponent(encoded[1].trim().replace(/^"|"$/g, ''));
+    } catch {
+      return encoded[1].trim();
+    }
+  }
+  const quoted = /filename="([^"]+)"/i.exec(disposition);
+  if (quoted?.[1]) {
+    return quoted[1];
+  }
+  const plain = /filename=([^;]+)/i.exec(disposition);
+  return plain?.[1]?.trim() || 'download';
+}
+
+function readExportFormat(value: string | null): ExportFormatHeader | null {
+  if (value === 'wav' || value === 'mp3') {
+    return value;
+  }
+  return null;
+}
+
+export async function requestBlob(path: string, init?: RequestInit): Promise<DownloadResult> {
   const headers = new Headers(init?.headers);
   if (init?.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -113,14 +147,13 @@ export async function requestBlob(path: string, init?: RequestInit): Promise<{ b
     throw new ApiError(response.status, errorMessage(payload, response.statusText || `HTTP ${response.status}`));
   }
   const blob = await response.blob();
-  const disposition = response.headers.get('content-disposition') ?? '';
-  const matched = /filename\*?=(?:UTF-8''|"?)([^";]+)/i.exec(disposition);
-  const filename = matched?.[1] ? decodeURIComponent(matched[1].replace(/"/g, '')) : 'download';
-  const formatHeader = response.headers.get('x-export-format');
+  const filename = filenameFromDisposition(response.headers.get('content-disposition') ?? '');
   return {
     blob,
     filename,
-    contentType: formatHeader ?? response.headers.get('content-type') ?? blob.type,
+    contentType: response.headers.get('content-type') ?? blob.type,
+    exportFormat: readExportFormat(response.headers.get('x-export-format')),
+    exportFallback: readExportFormat(response.headers.get('x-export-fallback')),
   };
 }
 
@@ -240,25 +273,22 @@ export function originalMediaUrl(projectId: string): string {
   return `${API_BASE}/projects/${projectId}/media/original`;
 }
 
-export function exportGp5(projectId: string): Promise<{ blob: Blob; filename: string; contentType: string }> {
+export function exportGp5(projectId: string): Promise<DownloadResult> {
   return requestBlob(`/projects/${projectId}/export/gp5`, { method: 'POST' });
 }
 
-export function exportMidi(projectId: string): Promise<{ blob: Blob; filename: string; contentType: string }> {
+export function exportMidi(projectId: string): Promise<DownloadResult> {
   return requestBlob(`/projects/${projectId}/export/midi`, { method: 'POST' });
 }
 
-export function exportAudio(
-  projectId: string,
-  body: ExportAudioRequest,
-): Promise<{ blob: Blob; filename: string; contentType: string }> {
+export function exportAudio(projectId: string, body: ExportAudioRequest): Promise<DownloadResult> {
   return requestBlob(`/projects/${projectId}/export/audio`, {
     method: 'POST',
     body: JSON.stringify(body),
   });
 }
 
-export function exportProjectJson(projectId: string): Promise<{ blob: Blob; filename: string; contentType: string }> {
+export function exportProjectJson(projectId: string): Promise<DownloadResult> {
   return requestBlob(`/projects/${projectId}/export/project`);
 }
 
@@ -277,12 +307,14 @@ export function subscribeJobEvents(
     return { close: () => undefined };
   }
   const source = new EventSource(`${API_BASE}/projects/${projectId}/jobs/${jobId}/events`);
+  let finished = false;
   const handleProgress = (event: Event) => {
     const message = event as MessageEvent<string>;
     try {
       const job = JSON.parse(message.data) as AnalysisJob;
       onProgress(job);
       if (job.status === 'Completed' || job.status === 'Failed' || job.status === 'Cancelled') {
+        finished = true;
         source.close();
       }
     } catch {
@@ -291,7 +323,8 @@ export function subscribeJobEvents(
   };
   source.addEventListener('progress', handleProgress);
   source.onerror = () => {
-    if (source.readyState === EventSource.CLOSED) {
+    if (finished || source.readyState === EventSource.CLOSED) {
+      source.close();
       return;
     }
     onError?.('進捗ストリームが切断されました');

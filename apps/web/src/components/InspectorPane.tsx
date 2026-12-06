@@ -27,7 +27,7 @@ export function InspectorPane() {
   }
   const track = project.tracks.find((item) => item.trackId === selectedTrackId) ?? project.tracks[0];
   const located = selectedEventId ? findEvent(project, selectedEventId) : null;
-  const assignment = track && located ? track.fingeringLayers[track.activeGenerationMode].assignments[located.event.eventId] : undefined;
+  const assignment = track && located ? track.fingeringLayers[track.activeGenerationMode]?.assignments[located.event.eventId] : undefined;
   const hypotheses = project.hypotheses.filter((hypothesis) => located && hypothesis.targetId === located.event.eventId);
   const bpm = project.timelineSync.tempoMap[0]?.bpm ?? 120;
 

@@ -217,7 +217,7 @@ tab-studio/
 - `POST /api/v1/projects/{projectId}/export/midi` -> `audio/midi`（`.mid` Standard MIDI File）
 - `POST /api/v1/projects/{projectId}/export/audio`
   - 入力: `{ mode: "stem" | "backing_no_guitar" | "custom_mix", stemId?: string, stemGains?: Record<string, number>, format: "wav" | "mp3" }`
-  - 応答: 音声バイナリダウンロード（`mp3` は `ffmpeg` 利用可能時にエンコード、未導入時は明示的エラーまたはWAVフォールバックをヘッダで通知）
+  - 応答: 音声バイナリダウンロード。`X-Export-Format` は実体の形式（`wav` または `mp3`）。`mp3` は `ffmpeg` 利用可能時にエンコードし、未導入時は WAV を返して `X-Export-Fallback: wav` と `X-Export-Format: wav` を付ける
 - `GET /api/v1/projects/{projectId}/export/project` -> `application/json`（`.tabstudio.json`）
 
 ---

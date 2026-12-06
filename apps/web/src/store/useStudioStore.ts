@@ -280,6 +280,21 @@ function fileSlug(title: string): string {
   return trimmed.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 80);
 }
 
+function deliveredAudioFormat(contentType: string, filename: string, requested: 'wav' | 'mp3'): 'wav' | 'mp3' {
+  const lowered = `${contentType} ${filename}`.toLowerCase();
+  if (lowered.includes('mpeg') || lowered.includes('mp3')) {
+    return 'mp3';
+  }
+  if (lowered.includes('wav')) {
+    return 'wav';
+  }
+  return requested;
+}
+
+function mp3FallbackNotice(delivered: string): string {
+  return `MP3 をエンコードできなかったため、${delivered.toUpperCase()} に切り替えて書き出しました。`;
+}
+
 function stageProgress(stage: AnalysisStage): number {
   switch (stage) {
     case 'Ingest':
@@ -377,7 +392,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
   ): Pick<StudioData, 'selectedTrackId' | 'selectedEventId' | 'selectedEventIds' | 'cursorStringIndex' | 'cursorTick'> => {
     const track = project.tracks.find((item) => item.trackId === trackId) ?? project.tracks[0] ?? null;
     const event = track?.events.find((item) => item.eventId === eventId) ?? null;
-    const assignment = track && event ? track.fingeringLayers[track.activeGenerationMode].assignments[event.eventId] : undefined;
+    const assignment = track && event ? track.fingeringLayers[track.activeGenerationMode]?.assignments[event.eventId] : undefined;
     const ids = eventIds.filter((id) => track?.events.some((item) => item.eventId === id));
     return {
       selectedTrackId: track?.trackId ?? null,
@@ -1032,7 +1047,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         return;
       }
       const event = track.events[0] ?? null;
-      const assignment = event ? track.fingeringLayers[track.activeGenerationMode].assignments[event.eventId] : undefined;
+      const assignment = event ? track.fingeringLayers[track.activeGenerationMode]?.assignments[event.eventId] : undefined;
       set({
         selectedTrackId: trackId,
         selectedEventId: event?.eventId ?? null,
@@ -1067,7 +1082,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           ids = events.slice(from, to + 1).map((event) => event.eventId);
         }
       }
-      const assignment = located.track.fingeringLayers[located.track.activeGenerationMode].assignments[eventId];
+      const assignment = located.track.fingeringLayers[located.track.activeGenerationMode]?.assignments[eventId];
       set({
         selectedTrackId: located.track.trackId,
         selectedEventId: eventId,
@@ -1100,7 +1115,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         stringIndex = Math.min(track.instrumentProfile.stringCount, stringIndex + 1);
       }
       const event = track.events.find((item) => {
-        const assignment = track.fingeringLayers[track.activeGenerationMode].assignments[item.eventId];
+        const assignment = track.fingeringLayers[track.activeGenerationMode]?.assignments[item.eventId];
         return assignment?.stringIndex === stringIndex && Math.abs(item.onsetTick - tick) < 2;
       });
       set({
@@ -1502,8 +1517,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (get().backendOnline) {
         try {
           const result = await exportAudioRequest(project.projectId, request);
-          const extension = result.contentType.includes('mpeg') || result.contentType.includes('mp3') ? 'mp3' : request.format;
-          triggerDownload(result.blob, result.filename === 'download' ? `${fileSlug(project.title)}.${extension}` : result.filename);
+          const delivered = result.exportFormat ?? deliveredAudioFormat(result.contentType, result.filename, request.format);
+          triggerDownload(result.blob, result.filename === 'download' ? `${fileSlug(project.title)}.${delivered}` : result.filename);
+          if (result.exportFallback) {
+            set({ lastError: mp3FallbackNotice(result.exportFormat ?? result.exportFallback) });
+          } else if (get().lastError?.startsWith('MP3 をエンコードできなかったため')) {
+            set({ lastError: null });
+          }
           return;
         } catch (error) {
           set({ lastError: `${errorText(error, '音声を書き出せませんでした')} TAB 合成の WAV を書き出します。` });

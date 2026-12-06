@@ -40,6 +40,18 @@ describe('studio surfaces', () => {
     expect(screen.getByTestId('tab-note-evt_shift')).toHaveAttribute('data-fret', '3');
   });
 
+  it('renders notes while a live analysis project still has no fingering layer', () => {
+    const project = buildDemoProject();
+    for (const track of project.tracks) {
+      track.fingeringLayers = {} as typeof track.fingeringLayers;
+    }
+    useStudioStore.getState().hydrate(project);
+    render(<Harness />);
+    expect(screen.getByTestId('tab-editor')).toBeInTheDocument();
+    expect(screen.getByTestId('tab-note-evt_suspect')).toBeInTheDocument();
+    expect(screen.getByTestId('fretboard')).toBeInTheDocument();
+  });
+
   it('shows the current fret and a lookahead hint on the fretboard', () => {
     render(<Harness />);
     expect(screen.getByTestId('fretboard')).toBeInTheDocument();

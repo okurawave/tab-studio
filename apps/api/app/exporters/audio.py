@@ -39,14 +39,25 @@ def export_audio(
     filename_base = _safe_name(project.title or "tab-studio")
     wav_bytes = _wav_bytes(audio, sample_rate)
     if audio_format == "wav":
-        return wav_bytes, "audio/wav", f"{filename_base}.wav", {}
+        return wav_bytes, "audio/wav", f"{filename_base}.wav", _delivery_headers("wav", audio_format)
     if audio_format == "mp3":
         if not ffmpeg_available():
-            headers = {"X-Export-Fallback": "wav", "X-Requested-Format": "mp3"}
-            return wav_bytes, "audio/wav", f"{filename_base}.wav", headers
+            return wav_bytes, "audio/wav", f"{filename_base}.wav", _delivery_headers("wav", audio_format)
         mp3 = _wav_bytes_to_mp3(wav_bytes)
-        return mp3, "audio/mpeg", f"{filename_base}.mp3", {}
-    raise ExportError(f"Unsupported audio format '{audio_format}'.")
+        return mp3, "audio/mpeg", f"{filename_base}.mp3", _delivery_headers("mp3", audio_format)
+    assert_never(audio_format)
+
+
+def _delivery_headers(delivered: ExportFormat, requested: ExportFormat) -> dict[str, str]:
+    """Name the bytes actually returned.
+
+    ``X-Export-Format`` is always ``wav`` or ``mp3``. ``X-Export-Fallback`` is
+    set to that same value only when it differs from the requested format.
+    """
+    headers = {"X-Export-Format": delivered}
+    if delivered != requested:
+        headers["X-Export-Fallback"] = delivered
+    return headers
 
 
 def _render(

@@ -1,0 +1,21 @@
+# Local analysis data and environments
+data/
+.venv/
+venv/
+
+# Frontend
+node_modules/
+dist/
+.vite/
+coverage/
+
+# Python
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+*.py[cod]
+*.egg-info/
+
+# Local tooling
+*.local
+.DS_Store

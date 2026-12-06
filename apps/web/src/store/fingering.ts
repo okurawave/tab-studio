@@ -175,6 +175,9 @@ export function optimizeAssignments(
 export function recomputeActiveLayer(track: Track, constraints: readonly UserConstraint[]): Track {
   const mode = track.activeGenerationMode;
   const layer = track.fingeringLayers[mode];
+  if (!layer) {
+    return { ...track };
+  }
   const locked = lockedEventIds(track.events, constraints);
   const assignments = optimizeAssignments(track.events, track.instrumentProfile, layer.assignments, locked);
   return {

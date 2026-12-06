@@ -212,16 +212,39 @@ def test_wav_export_and_mp3_fallback(tmp_path) -> None:
     assert payload[:4] == b"RIFF"
     assert media_type == "audio/wav"
     assert filename.endswith(".wav")
-    assert headers == {}
-    fallback, fallback_type, fallback_name, extra = export_audio(project, repo, "custom_mix", None, {stem.stem_id: 0.5}, "mp3")
-    if extra.get("X-Export-Fallback") == "wav":
-        assert fallback[:4] == b"RIFF"
-        assert fallback_type == "audio/wav"
-        assert extra["X-Requested-Format"] == "mp3"
-        assert fallback_name.endswith(".wav")
+    assert headers == {"X-Export-Format": "wav"}
+    assert "X-Export-Fallback" not in headers
+    encoded, encoded_type, encoded_name, encoded_headers = export_audio(
+        project, repo, "custom_mix", None, {stem.stem_id: 0.5}, "mp3"
+    )
+    if encoded_headers.get("X-Export-Fallback") == "wav":
+        assert encoded[:4] == b"RIFF"
+        assert encoded_type == "audio/wav"
+        assert encoded_headers["X-Export-Format"] == "wav"
+        assert encoded_name.endswith(".wav")
     else:
-        assert fallback[:3] == b"ID3" or fallback[0] == 0xFF
-        assert fallback_type == "audio/mpeg"
+        assert encoded[:3] == b"ID3" or encoded[0] == 0xFF
+        assert encoded_type == "audio/mpeg"
+        assert encoded_headers == {"X-Export-Format": "mp3"}
+        assert encoded_name.endswith(".mp3")
+
+
+def test_mp3_without_ffmpeg_falls_back_to_wav_headers(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.exporters.audio.ffmpeg_available", lambda: False)
+    project = _noted_project()
+    repo = ProjectRepository(tmp_path)
+    repo.ensure_layout(project.project_id)
+    sample_rate = 44100
+    tone = np.linspace(0, 1, sample_rate, dtype=np.float32)
+    audio = np.stack([0.2 * np.sin(2 * np.pi * 220 * tone), 0.2 * np.sin(2 * np.pi * 220 * tone)], axis=1)
+    stem = project.stems[0]
+    write_wav(repo.stem_path(project.project_id, stem.stem_id), audio, sample_rate)
+    payload, media_type, filename, headers = export_audio(project, repo, "custom_mix", None, {stem.stem_id: 1.0}, "mp3")
+    assert payload[:4] == b"RIFF"
+    assert media_type == "audio/wav"
+    assert filename.endswith(".wav")
+    assert headers == {"X-Export-Format": "wav", "X-Export-Fallback": "wav"}
+    assert "X-Requested-Format" not in headers
 
 
 def test_confirmed_assignment_survives_in_the_layer_model() -> None:

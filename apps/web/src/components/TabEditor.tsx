@@ -47,7 +47,7 @@ export function TabEditor() {
     return <section className="flex flex-1 items-center justify-center text-sm text-studio-muted">TAB は解析後、またはトラック追加後に編集できます</section>;
   }
   const profile = track.instrumentProfile;
-  const layer = track.fingeringLayers[track.activeGenerationMode];
+  const assignments = track.fingeringLayers[track.activeGenerationMode]?.assignments;
   const transpose = project.practiceState.transposeSemitones;
   const width = LABEL_WIDTH + measures.length * MEASURE_WIDTH;
   const height = HEADER + profile.stringCount * STRING_HEIGHT + 8;
@@ -98,7 +98,7 @@ export function TabEditor() {
             );
           })}
           {track.events.map((event) => {
-            const position = resolveDisplayPosition(event.pitchMidi, layer.assignments[event.eventId], profile, transpose);
+            const position = resolveDisplayPosition(event.pitchMidi, assignments?.[event.eventId], profile, transpose);
             if (!position) {
               return null;
             }
