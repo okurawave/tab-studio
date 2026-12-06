@@ -24,7 +24,7 @@ from benchmarks.metrics import (
     evaluate_prediction,
 )
 from benchmarks.oracle import evaluate_oracle_fingering
-from benchmarks.resources import ResourceMonitor, aggregate_run_resources
+from benchmarks.resources import IN_PROCESS_MODE, ResourceMonitor, aggregate_run_resources, resources_for_remote_transport
 from benchmarks.parsers import (
     parse_gp5_bytes,
     parse_midi_bytes,
@@ -107,7 +107,7 @@ class InProcessTestClientTransport(ApiTransport):
 
     @property
     def mode_label(self) -> str:
-        return "in-process-testclient"
+        return IN_PROCESS_MODE
 
     @property
     def base_url(self) -> str:
@@ -322,24 +322,33 @@ def evaluate_case(
     audio_bytes = case.audio_path.read_bytes()
     project_id: str | None = None
     resources = _empty_resources()
+
+    def _import_and_wait() -> dict[str, Any]:
+        nonlocal project_id
+        created = transport.post_file_json(
+            "/api/v1/projects/import/file",
+            filename=case.audio_path.name,
+            content=audio_bytes,
+            mime_type=case.audio_mime_type,
+            form_data=_import_form(
+                case,
+                transcription_backend=transcription_backend,
+                separation_backend=separation_backend,
+            ),
+        )
+        project_id = str(created["project"]["projectId"])
+        job_id = str(created["job"]["jobId"])
+        return _wait_for_job(transport, project_id, job_id, timeout_s=job_timeout_s)
+
     try:
         started = time.perf_counter()
-        with ResourceMonitor() as monitor:
-            created = transport.post_file_json(
-                "/api/v1/projects/import/file",
-                filename=case.audio_path.name,
-                content=audio_bytes,
-                mime_type=case.audio_mime_type,
-                form_data=_import_form(
-                    case,
-                    transcription_backend=transcription_backend,
-                    separation_backend=separation_backend,
-                ),
-            )
-            project_id = str(created["project"]["projectId"])
-            job_id = str(created["job"]["jobId"])
-            final_job = _wait_for_job(transport, project_id, job_id, timeout_s=job_timeout_s)
-        resources = monitor.snapshot()
+        if transport.mode_label == IN_PROCESS_MODE:
+            with ResourceMonitor() as monitor:
+                final_job = _import_and_wait()
+            resources = monitor.snapshot()
+        else:
+            final_job = _import_and_wait()
+            resources = resources_for_remote_transport()
         wall_time_ms = (time.perf_counter() - started) * 1000.0
         audit = _backend_audit(final_job)
 

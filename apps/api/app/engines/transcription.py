@@ -26,7 +26,7 @@ from app.domain.models import (
 )
 from app.domain.profiles import BASS_TUNINGS, GUITAR_TUNINGS, default_profile
 from app.engines.basic_pitch_onnx import BasicPitchOnnxError, transcribe_audio_onnx
-from app.engines.dsp import ensure_stereo, hz_to_midi, note_label, sos_filter
+from app.engines.dsp import ensure_stereo, hz_to_midi, midi_to_hz, note_label, sos_filter
 from app.engines.rhythm import duration_to_ticks, ms_to_tick
 
 logger = logging.getLogger(__name__)
@@ -78,6 +78,7 @@ def transcribe_project_detailed(
         polyphonic=True,
         fmin=75.0,
         fmax=1400.0,
+        kind=InstrumentKind.GUITAR,
         backend=backend,
     )
     bass_backend = TranscriptionBackend.DSP if guitar_fallback_reason is not None else backend
@@ -88,6 +89,7 @@ def transcribe_project_detailed(
         polyphonic=False,
         fmin=35.0,
         fmax=350.0,
+        kind=InstrumentKind.BASS,
         backend=bass_backend,
     )
 
@@ -188,6 +190,42 @@ def _track(project: Project, track_id: str) -> Track:
     raise KeyError(track_id)
 
 
+def _profile_for_kind(project: Project, kind: InstrumentKind) -> InstrumentProfile:
+    for track in project.tracks:
+        if track.instrument_profile.instrument_kind == kind:
+            return track.instrument_profile
+    return default_profile(kind)
+
+
+def _profile_frequency_bounds(profile: InstrumentProfile) -> tuple[float, float]:
+    """Hz window that keeps this profile's open strings, including lowered tunings.
+
+    Basic Pitch's frequency gate drops bins below ``round(hz_to_midi(fmin) - 21)``.
+    The floor sits half a semitone under the lowest kept MIDI so rounding cannot
+    exclude it. Two extra semitones cover drop and whole-step-down tunings, which
+    are hypothesized only after transcription while the profile is still standard.
+    DSP peak-picking keeps its own fixed floors; only the ONNX decoder uses this.
+    """
+    if profile.tuning_pitches:
+        lowest = min(int(pitch) for pitch in profile.tuning_pitches)
+        highest_open = max(int(pitch) for pitch in profile.tuning_pitches)
+    elif profile.instrument_kind == InstrumentKind.BASS:
+        lowest, highest_open = 28, 43
+    elif profile.instrument_kind == InstrumentKind.GUITAR:
+        lowest, highest_open = 40, 64
+    else:
+        raise AssertionError(f"Unhandled InstrumentKind: {profile.instrument_kind!r}")
+    low_midi = lowest - 2
+    high_midi = highest_open + max(int(profile.fret_count), 0)
+    if profile.instrument_kind == InstrumentKind.BASS:
+        role_fmax = 350.0
+    elif profile.instrument_kind == InstrumentKind.GUITAR:
+        role_fmax = 1400.0
+    else:
+        raise AssertionError(f"Unhandled InstrumentKind: {profile.instrument_kind!r}")
+    return midi_to_hz(low_midi - 0.5), max(role_fmax, midi_to_hz(high_midi + 0.5))
+
+
 def _events_for_role(
     project: Project,
     stem: AudioStem | None,
@@ -195,6 +233,7 @@ def _events_for_role(
     polyphonic: bool,
     fmin: float,
     fmax: float,
+    kind: InstrumentKind,
     backend: TranscriptionBackend = TranscriptionBackend.AUTO,
 ) -> tuple[list[MusicalEvent], str, str | None]:
     if stem is None or not stem.ready:
@@ -209,7 +248,8 @@ def _events_for_role(
 
     fallback_reason: str | None = None
     if backend in {TranscriptionBackend.AUTO, TranscriptionBackend.BASIC_PITCH_ONNX}:
-        basic, error_reason = _basic_pitch_notes(audio, sample_rate, fmin=fmin, fmax=fmax)
+        onnx_fmin, onnx_fmax = _profile_frequency_bounds(_profile_for_kind(project, kind))
+        basic, error_reason = _basic_pitch_notes(audio, sample_rate, fmin=onnx_fmin, fmax=onnx_fmax)
         if basic is not None:
             return _events_from_notes(basic, project), "basic-pitch-onnx", None
         fallback_reason = (

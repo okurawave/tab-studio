@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,8 +18,10 @@ from benchmarks.metrics import (
     evaluate_prediction,
 )
 from benchmarks.oracle import evaluate_oracle_fingering
-from benchmarks.resources import CPU_VRAM_NOTE, ResourceMonitor
-from benchmarks.schema import GroundTruthAnnotation, GroundTruthNote, PredictedNote, PredictedTrack
+from benchmarks import resources as resource_monitor
+from benchmarks.resources import CPU_VRAM_NOTE, ResourceMonitor, resources_for_remote_transport
+from benchmarks.runner import evaluate_case
+from benchmarks.schema import BenchmarkCase, GroundTruthAnnotation, GroundTruthNote, PredictedNote, PredictedTrack
 
 
 def _track(notes: list[PredictedNote], *, has_fingering: bool = True) -> PredictedTrack:
@@ -174,6 +178,118 @@ def test_cli_accepts_transcription_and_separation_backends() -> None:
     except SystemExit:
         rejected = True
     assert rejected is True
+
+
+def test_vram_prefers_process_nvidia_smi_over_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Cuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def max_memory_allocated() -> int:
+            return 999 * 1024 * 1024
+
+        @staticmethod
+        def reset_peak_memory_stats() -> None:
+            return None
+
+    monkeypatch.setattr(resource_monitor, "torch", SimpleNamespace(cuda=_Cuda()))
+    monkeypatch.setenv("TABSTUDIO_ML_DEVICE", "auto")
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
+        assert "--query-compute-apps=pid,used_memory" in cmd
+        return SimpleNamespace(returncode=0, stdout=f"{os.getpid()}, 640\n")
+
+    monkeypatch.setattr(resource_monitor.subprocess, "run", fake_run)
+    with ResourceMonitor(interval_s=0.01) as monitor:
+        pass
+    snapshot = monitor.snapshot()
+    assert snapshot["cuda_backend"] == "nvidia-smi"
+    assert snapshot["peak_vram_mb"] == 640.0
+    assert snapshot["peak_vram_note"] is None
+
+
+def test_torch_vram_is_labeled_when_nvidia_smi_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Cuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def max_memory_allocated() -> int:
+            return 0
+
+        @staticmethod
+        def reset_peak_memory_stats() -> None:
+            return None
+
+    monkeypatch.setattr(resource_monitor, "torch", SimpleNamespace(cuda=_Cuda()))
+    monkeypatch.setenv("TABSTUDIO_ML_DEVICE", "cuda")
+
+    def fake_run(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        raise FileNotFoundError("nvidia-smi")
+
+    monkeypatch.setattr(resource_monitor.subprocess, "run", fake_run)
+    with ResourceMonitor(interval_s=0.01) as monitor:
+        pass
+    snapshot = monitor.snapshot()
+    assert snapshot["cuda_backend"] == "torch"
+    assert snapshot["peak_vram_mb"] == 0.0
+    assert snapshot["peak_vram_note"] is not None
+    assert "ONNX Runtime" in snapshot["peak_vram_note"]
+    assert "PyTorch" in snapshot["peak_vram_note"]
+
+
+def test_http_transport_does_not_record_client_rss(tmp_path) -> None:
+    wav = tmp_path / "tone.wav"
+    wav.write_bytes(b"not-decoded")
+    case = BenchmarkCase(
+        case_id="http-mem",
+        ground_truth=GroundTruthAnnotation(
+            case_id="http-mem",
+            description="remote",
+            bpm=120.0,
+            beats_ms=[0.0],
+            duration_ms=500.0,
+            notes=[GroundTruthNote(onset_ms=0.0, offset_ms=200.0, midi=40, string=6, fret=0)],
+        ),
+        audio_path=wav,
+    )
+
+    class _Http:
+        mode_label = "http-server"
+        base_url = "http://127.0.0.1:9"
+
+        def post_file_json(self, _path: str, **_kwargs: object) -> dict:
+            return {"project": {"projectId": "p1"}, "job": {"jobId": "j1"}}
+
+        def get_json(self, _path: str) -> dict:
+            return {
+                "status": "Failed",
+                "error": "stopped",
+                "requestedBackends": {},
+                "activeBackends": {},
+                "fallbackUsed": False,
+                "fallbackReasons": [],
+            }
+
+        def post_bytes(self, _path: str) -> bytes:
+            raise AssertionError("export should not run after a failed job")
+
+        def delete(self, _path: str) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    result = evaluate_case(_Http(), case, cleanup_project=True)  # type: ignore[arg-type]
+    assert result["status"] == "failed"
+    assert result["peak_ram_mb"] is None
+    assert result["peak_vram_mb"] is None
+    assert result["peak_vram_note"] == resources_for_remote_transport()["peak_vram_note"]
+    assert "HTTP" in result["peak_vram_note"]
+    assert "null" in result["peak_vram_note"]
 
 
 def test_standard_cases_carry_playing_condition_tags() -> None:

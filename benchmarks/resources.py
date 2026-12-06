@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from pathlib import Path
@@ -16,6 +17,15 @@ except ImportError:
     torch = None  # type: ignore[assignment]
 
 CPU_VRAM_NOTE = "CUDA is not available; peak_vram_mb is null on this CPU environment."
+TORCH_VRAM_NOTE = (
+    "peak_vram_mb is the PyTorch caching-allocator peak only and does not include "
+    "ONNX Runtime CUDA allocations. nvidia-smi was not available for a process-wide measurement."
+)
+HTTP_RESOURCE_NOTE = (
+    "Resource sampling is unavailable for HTTP transport; client process RSS is not the API "
+    "server's analysis memory, so peak_ram_mb and peak_vram_mb are null."
+)
+IN_PROCESS_MODE = "in-process-testclient"
 _STATUS_PATH = Path("/proc/self/status")
 
 
@@ -47,61 +57,110 @@ def process_hwm_mb() -> float | None:
     return kb / 1024.0
 
 
-def _cuda_backend() -> str:
-    if torch is not None:
-        try:
-            cuda = getattr(torch, "cuda", None)
-            if cuda is not None and bool(cuda.is_available()):
-                return "torch"
-        except Exception:
-            return "none"
+def _env_device() -> str:
+    return os.environ.get("TABSTUDIO_ML_DEVICE", "auto").strip().lower() or "auto"
+
+
+def _torch_cuda_available() -> bool:
+    if torch is None:
+        return False
+    try:
+        cuda = getattr(torch, "cuda", None)
+        return cuda is not None and bool(cuda.is_available())
+    except Exception:
+        return False
+
+
+def _cuda_measurement_requested() -> bool:
+    """True when this process may allocate CUDA memory for transcription or separation.
+
+    ONNX Runtime is not imported here. Loading it changes process-wide numeric
+    libraries enough to move DSP fingering. CUDA use is inferred from PyTorch, or
+    from an explicit ``cuda`` / ``gpu`` device plus a working ``nvidia-smi``.
+    """
+    preference = _env_device()
+    if preference == "cpu":
+        return False
+    if _torch_cuda_available():
+        return preference in {"auto", "cuda", "gpu"}
+    if preference in {"cuda", "gpu"}:
+        return _query_process_vram_mb() is not None
+    return False
+
+
+def _query_process_vram_mb() -> float | None:
+    """This process's GPU memory in MiB, including ONNX Runtime allocations.
+
+    ``None`` means nvidia-smi could not be queried. ``0.0`` means the query succeeded
+    and this process currently has no compute-app allocation.
+    """
     try:
         result = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            [
+                "nvidia-smi",
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
             capture_output=True,
             text=True,
             timeout=2,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    pid = os.getpid()
+    total = 0.0
+    for line in result.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            row_pid = int(parts[0])
+            megabytes = float(parts[1])
+        except ValueError:
+            continue
+        if row_pid == pid:
+            total += megabytes
+    return total
+
+
+def _cuda_backend() -> str:
+    if not _cuda_measurement_requested():
         return "none"
-    if result.returncode == 0 and result.stdout.strip():
+    if _query_process_vram_mb() is not None:
         return "nvidia-smi"
+    if _torch_cuda_available():
+        return "torch"
     return "none"
 
 
+def _unavailable_vram_note() -> str:
+    return CPU_VRAM_NOTE
+
+
 def _sample_vram_mb(backend: str) -> float | None:
+    if backend == "nvidia-smi":
+        return _query_process_vram_mb()
     if backend == "torch" and torch is not None:
         try:
             return float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
         except Exception:
             return None
-    if backend == "nvidia-smi":
-        try:
-            result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if result.returncode != 0:
-            return None
-        values: list[float] = []
-        for line in result.stdout.splitlines():
-            text = line.strip().split(",")[0].strip()
-            if not text or text.lower() == "[n/a]":
-                continue
-            try:
-                values.append(float(text))
-            except ValueError:
-                continue
-        if not values:
-            return None
-        return max(values)
-    return None
+    if backend == "none":
+        return None
+    raise AssertionError(f"Unhandled CUDA measurement backend: {backend}")
+
+
+def resources_for_remote_transport() -> dict[str, Any]:
+    """Explicit nulls for a live HTTP server. Client RSS is not analysis memory."""
+    return {
+        "peak_ram_mb": None,
+        "peak_vram_mb": None,
+        "peak_vram_note": HTTP_RESOURCE_NOTE,
+        "cuda_backend": "none",
+    }
 
 
 class ResourceMonitor:
@@ -116,6 +175,7 @@ class ResourceMonitor:
         self._start_rss_mb: float | None = None
         self._start_vram_mb: float | None = None
         self._cuda_backend = "none"
+        self._vram_note: str | None = CPU_VRAM_NOTE
         self._lock = threading.Lock()
 
     def __enter__(self) -> ResourceMonitor:
@@ -125,6 +185,14 @@ class ResourceMonitor:
                 torch.cuda.reset_peak_memory_stats()
             except Exception:
                 self._cuda_backend = "none"
+        if self._cuda_backend == "nvidia-smi":
+            self._vram_note = None
+        elif self._cuda_backend == "torch":
+            self._vram_note = TORCH_VRAM_NOTE
+        elif self._cuda_backend == "none":
+            self._vram_note = _unavailable_vram_note()
+        else:
+            raise AssertionError(f"Unhandled CUDA measurement backend: {self._cuda_backend}")
         self._sample()
         with self._lock:
             self._start_rss_mb = self._rss_samples[-1] if self._rss_samples else None
@@ -151,15 +219,20 @@ class ResourceMonitor:
             increment = max(0.0, peak_rss - start_rss)
         if self._cuda_backend == "none":
             peak_vram = None
-            vram_note = CPU_VRAM_NOTE
-        else:
+            vram_note = self._vram_note or CPU_VRAM_NOTE
+        elif self._cuda_backend == "nvidia-smi":
             peak_vram = max(vram_samples) if vram_samples else None
             if peak_vram is None:
-                vram_note = CPU_VRAM_NOTE
+                vram_note = _unavailable_vram_note()
             else:
                 vram_note = None
-                if start_vram is not None and self._cuda_backend == "nvidia-smi":
+                if start_vram is not None:
                     peak_vram = max(peak_vram, start_vram)
+        elif self._cuda_backend == "torch":
+            peak_vram = max(vram_samples) if vram_samples else None
+            vram_note = TORCH_VRAM_NOTE
+        else:
+            raise AssertionError(f"Unhandled CUDA measurement backend: {self._cuda_backend}")
         hwm = process_hwm_mb()
         return {
             "peak_ram_mb": {

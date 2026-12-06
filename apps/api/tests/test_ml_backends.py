@@ -4,16 +4,22 @@ import numpy as np
 import pytest
 
 from app.config import configured_separation_backend
-from app.domain.models import SeparationBackend, StemRole, TranscriptionBackend
+from app.domain.ids import new_id
+from app.domain.models import AudioStem, InstrumentKind, SeparationBackend, SourceType, StemRole, TranscriptionBackend
+from app.domain.profiles import default_profile
 from app.engines import basic_pitch_onnx
 from app.engines.basic_pitch_onnx import (
+    MIDI_OFFSET,
     BasicPitchOnnxError,
+    _constrain_frequency,
     ensure_model_path,
     probe_basic_pitch_onnx,
     reset_runtime_caches,
     transcribe_audio_onnx,
 )
 from app.engines.dsp import midi_to_hz
+from app.engines.transcription import _profile_frequency_bounds, transcribe_project_detailed
+from app.services.factory import make_project
 from app.engines.media import synthesize_demo, write_wav
 from app.engines.ml_health import detect_torch_device, reset_ml_health_caches
 from app.engines.rhythm import analyze_rhythm
@@ -366,3 +372,76 @@ def test_auto_download_disabled_reports_unready_without_network(tmp_path, monkey
 
     with pytest.raises(BasicPitchOnnxError, match="auto-download is disabled"):
         ensure_model_path()
+
+
+def _bin_kept(fmin: float, fmax: float, midi: int) -> bool:
+    onsets = np.ones((4, 88), dtype=np.float32)
+    frames = np.ones((4, 88), dtype=np.float32)
+    kept, _frames = _constrain_frequency(onsets, frames, fmin, fmax)
+    return float(kept[0, midi - MIDI_OFFSET]) == 1.0
+
+
+def test_profile_frequency_bounds_keep_extended_open_strings() -> None:
+    seven = _profile_frequency_bounds(default_profile(InstrumentKind.GUITAR, 7))
+    assert _bin_kept(seven[0], seven[1], 35) is True
+    assert _bin_kept(75.0, 1400.0, 35) is False
+    six = _profile_frequency_bounds(default_profile(InstrumentKind.GUITAR, 6))
+    assert _bin_kept(six[0], six[1], 38) is True
+    five = _profile_frequency_bounds(default_profile(InstrumentKind.BASS, 5))
+    assert _bin_kept(five[0], five[1], 23) is True
+    assert _bin_kept(35.0, 350.0, 23) is False
+
+
+def test_onnx_transcription_uses_profile_bounds(monkeypatch) -> None:
+    captured: list[float | None] = []
+
+    def fake_onnx(_audio: np.ndarray, _sample_rate: int, **kwargs: object) -> list[tuple[float, float, int, float]]:
+        min_freq = kwargs.get("min_freq")
+        captured.append(float(min_freq) if isinstance(min_freq, (int, float)) else None)
+        return []
+
+    monkeypatch.setattr("app.engines.transcription.transcribe_audio_onnx", fake_onnx)
+
+    def load_stem(_stem: AudioStem) -> tuple[np.ndarray, int]:
+        return np.full((2000, 2), 0.2, dtype=np.float32), 22050
+
+    guitar = make_project(
+        title="Seven",
+        artist="",
+        source_type=SourceType.AUDIO_FILE,
+        source_uri_or_path="memory",
+        original_filename="seven.wav",
+        duration_ms=1000.0,
+        sample_rate=22050,
+        instrument_kind=InstrumentKind.GUITAR,
+        string_count=7,
+    )
+    transcribe_project_detailed(guitar, load_stem, backend=TranscriptionBackend.BASIC_PITCH_ONNX)
+    assert captured and captured[0] is not None
+    assert captured[0] < midi_to_hz(35)
+
+    captured.clear()
+    bass = make_project(
+        title="Five",
+        artist="",
+        source_type=SourceType.AUDIO_FILE,
+        source_uri_or_path="memory",
+        original_filename="five.wav",
+        duration_ms=1000.0,
+        sample_rate=22050,
+        instrument_kind=InstrumentKind.BASS,
+        string_count=5,
+    )
+    bass.stems.append(
+        AudioStem(
+            stem_id=new_id(),
+            asset_id=bass.media_asset.asset_id,
+            role=StemRole.BASS,
+            label="Bass",
+            ready=True,
+        )
+    )
+    transcribe_project_detailed(bass, load_stem, backend=TranscriptionBackend.BASIC_PITCH_ONNX)
+    assert len(captured) >= 2
+    assert captured[1] is not None
+    assert captured[1] < midi_to_hz(23)
