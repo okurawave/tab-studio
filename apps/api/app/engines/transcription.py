@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import tempfile
+import logging
 from collections.abc import Callable
-from pathlib import Path
+from dataclasses import dataclass
 
 import numpy as np
 from scipy import signal
@@ -21,13 +21,15 @@ from app.domain.models import (
     ReviewStatus,
     StemRole,
     Track,
+    TranscriptionBackend,
     TranscriptionHypothesis,
 )
 from app.domain.profiles import BASS_TUNINGS, GUITAR_TUNINGS, default_profile
+from app.engines.basic_pitch_onnx import BasicPitchOnnxError, transcribe_audio_onnx
 from app.engines.dsp import ensure_stereo, hz_to_midi, note_label, sos_filter
-from app.engines.media import write_wav
-from app.engines.optional_imports import optional_module
 from app.engines.rhythm import duration_to_ticks, ms_to_tick
+
+logger = logging.getLogger(__name__)
 
 _GUITAR_TUNING_LIBRARY: list[tuple[str, list[int]]] = [
     ("Standard", GUITAR_TUNINGS[6]),
@@ -47,9 +49,20 @@ _BASS_TUNING_LIBRARY: list[tuple[str, list[int]]] = [
 StemLoader = Callable[[AudioStem], tuple[np.ndarray, int] | None]
 
 
-def transcribe_project(project: Project, load_stem: StemLoader) -> str:
-    """Fill musical events on the primary track and a companion bass or guitar track."""
-    engine = "dsp-stft-peaks"
+@dataclass(frozen=True)
+class TranscriptionOutcome:
+    engine_name: str
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+    warnings: list[str] = ()  # type: ignore[assignment]
+
+
+def transcribe_project_detailed(
+    project: Project,
+    load_stem: StemLoader,
+    backend: TranscriptionBackend = TranscriptionBackend.AUTO,
+) -> TranscriptionOutcome:
+    """Fill musical events and return the active engine plus explicit fallback metadata."""
     primary = project.tracks[0] if project.tracks else None
     if primary is None:
         primary = _blank_track("Guitar", default_profile(InstrumentKind.GUITAR))
@@ -57,24 +70,34 @@ def transcribe_project(project: Project, load_stem: StemLoader) -> str:
     guitar_stem = _stem_by_role(project, StemRole.GUITAR)
     bass_stem = _stem_by_role(project, StemRole.BASS)
     full_stem = _stem_by_role(project, StemRole.FULL_MIX)
-    guitar_events, guitar_engine = _events_for_role(
+
+    guitar_events, guitar_engine, guitar_fallback_reason = _events_for_role(
         project,
         guitar_stem or full_stem,
         load_stem,
         polyphonic=True,
         fmin=75.0,
         fmax=1400.0,
+        backend=backend,
     )
-    bass_events, bass_engine = _events_for_role(
+    bass_backend = TranscriptionBackend.DSP if guitar_fallback_reason is not None else backend
+    bass_events, bass_engine, bass_fallback_reason = _events_for_role(
         project,
         bass_stem,
         load_stem,
         polyphonic=False,
         fmin=35.0,
         fmax=350.0,
+        backend=bass_backend,
     )
-    if guitar_engine == "basic-pitch" or bass_engine == "basic-pitch":
-        engine = "basic-pitch"
+
+    fallback_reason = guitar_fallback_reason or bass_fallback_reason
+    fallback_used = fallback_reason is not None
+    if guitar_engine == "basic-pitch-onnx" or bass_engine == "basic-pitch-onnx":
+        engine = "basic-pitch-onnx"
+    else:
+        engine = "dsp-stft-peaks"
+
     _assign_events(project, primary, guitar_events, bass_events)
     _link_stems(project)
     kept_types = {HypothesisTargetType.BEAT_GRID}
@@ -83,7 +106,23 @@ def transcribe_project(project: Project, load_stem: StemLoader) -> str:
         project.hypotheses.extend(_pitch_hypotheses(track))
         project.hypotheses.extend(_tuning_hypotheses(track))
         project.hypotheses.extend(_capo_hypotheses(track))
-    return engine
+
+    warnings = [fallback_reason] if fallback_reason is not None else []
+    return TranscriptionOutcome(
+        engine_name=engine,
+        fallback_used=fallback_used,
+        fallback_reason=fallback_reason,
+        warnings=warnings,
+    )
+
+
+def transcribe_project(
+    project: Project,
+    load_stem: StemLoader,
+    backend: TranscriptionBackend = TranscriptionBackend.AUTO,
+) -> str:
+    """Fill musical events on the primary track and a companion bass or guitar track."""
+    return transcribe_project_detailed(project, load_stem, backend=backend).engine_name
 
 
 def _assign_events(
@@ -156,17 +195,27 @@ def _events_for_role(
     polyphonic: bool,
     fmin: float,
     fmax: float,
-) -> tuple[list[MusicalEvent], str]:
+    backend: TranscriptionBackend = TranscriptionBackend.AUTO,
+) -> tuple[list[MusicalEvent], str, str | None]:
     if stem is None or not stem.ready:
-        return [], "dsp-stft-peaks"
+        return [], "dsp-stft-peaks", None
     loaded = load_stem(stem)
     if loaded is None:
-        return [], "dsp-stft-peaks"
+        return [], "dsp-stft-peaks", None
     audio, sample_rate = loaded
     mono = ensure_stereo(audio).mean(axis=1)
-    basic = _basic_pitch_notes(stem, audio, sample_rate)
-    if basic is not None:
-        return _events_from_notes(basic, project), "basic-pitch"
+
+    fallback_reason: str | None = None
+    if backend in {TranscriptionBackend.AUTO, TranscriptionBackend.BASIC_PITCH_ONNX}:
+        basic, error_reason = _basic_pitch_notes(audio, sample_rate, fmin=fmin, fmax=fmax)
+        if basic is not None:
+            return _events_from_notes(basic, project), "basic-pitch-onnx", None
+        fallback_reason = (
+            f"NoteTranscription: basic-pitch-onnx unavailable ({error_reason}); fell back to dsp-stft-peaks."
+            if error_reason
+            else "NoteTranscription: basic-pitch-onnx unavailable; fell back to dsp-stft-peaks."
+        )
+
     if polyphonic:
         detected = _transcribe_polyphonic(mono, sample_rate, fmin, fmax)
         if len(detected) < 4:
@@ -175,7 +224,7 @@ def _events_for_role(
                 detected = monophonic
     else:
         detected = _transcribe_monophonic(mono, sample_rate, fmin, fmax)
-    return _events_from_notes(detected, project), "dsp-stft-peaks"
+    return _events_from_notes(detected, project), "dsp-stft-peaks", fallback_reason
 
 
 def _events_from_notes(notes: list[tuple[float, float, int, float]], project: Project) -> list[MusicalEvent]:
@@ -358,17 +407,26 @@ def _autocorr_f0(frame: np.ndarray, sample_rate: int, fmin: float, fmax: float) 
 
 
 def _basic_pitch_notes(
-    stem: AudioStem,
     audio: np.ndarray,
     sample_rate: int,
-) -> list[tuple[float, float, int, float]] | None:
-    del stem
-    if optional_module("basic_pitch.inference") is None:
-        return None
-    with tempfile.TemporaryDirectory(prefix="tabstudio-bp-") as directory:
-        wav_path = Path(directory) / "stem.wav"
-        write_wav(wav_path, audio, sample_rate)
-        return _basic_pitch_from_file(str(wav_path))
+    *,
+    fmin: float,
+    fmax: float,
+) -> tuple[list[tuple[float, float, int, float]] | None, str | None]:
+    try:
+        notes = transcribe_audio_onnx(
+            audio,
+            sample_rate,
+            min_freq=fmin,
+            max_freq=fmax,
+        )
+        return notes, None
+    except BasicPitchOnnxError as exc:
+        logger.warning("Basic Pitch ONNX unavailable: %s", exc)
+        return None, str(exc)
+    except Exception as exc:
+        logger.exception("Basic Pitch ONNX inference failed; falling back to DSP")
+        return None, f"Basic Pitch ONNX inference failed: {exc}"
 
 
 def _annotate_articulations(events: list[MusicalEvent]) -> None:
@@ -559,31 +617,3 @@ def _link_stems(project: Project) -> None:
         stem = by_role.get(role) or by_role.get(StemRole.FULL_MIX)
         if stem is not None:
             track.linked_stem_id = stem.stem_id
-
-
-def _basic_pitch_from_file(path: str) -> list[tuple[float, float, int, float]] | None:
-    """Call basic-pitch on a WAV path when the optional package is installed."""
-    inference = optional_module("basic_pitch.inference")
-    if inference is None:
-        return None
-    try:
-        _model_output, _midi_data, note_events = inference.predict(path)
-    except Exception:
-        return None
-    notes: list[tuple[float, float, int, float]] = []
-    for event in note_events:
-        if isinstance(event, dict):
-            start = float(event.get("start_time_s") or event.get("start") or 0.0)
-            end = float(event.get("end_time_s") or event.get("end") or start + 0.1)
-            pitch = int(round(float(event.get("pitch_midi") or event.get("pitch") or 0)))
-            amplitude = float(event.get("amplitude") or event.get("velocity") or 0.7)
-        else:
-            start = float(event[0])
-            end = float(event[1])
-            pitch = int(round(float(event[2])))
-            amplitude = float(event[3]) if len(event) > 3 else 0.7
-        if pitch <= 0:
-            continue
-        normalized = amplitude if amplitude <= 1 else amplitude / 127.0
-        notes.append((start, end, pitch, max(0.05, min(1.0, normalized))))
-    return notes

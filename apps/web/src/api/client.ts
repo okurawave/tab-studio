@@ -207,6 +207,12 @@ export function importProjectFile(file: File, fields: ImportFileFields): Promise
   if (fields.stringCount !== undefined) {
     body.append('stringCount', String(fields.stringCount));
   }
+  if (fields.transcriptionBackend) {
+    body.append('transcriptionBackend', fields.transcriptionBackend);
+  }
+  if (fields.separationBackend) {
+    body.append('separationBackend', fields.separationBackend);
+  }
   return requestJson<ProjectJobResponse>('/projects/import/file', { method: 'POST', body });
 }
 

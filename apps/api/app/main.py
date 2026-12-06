@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.engines.media import MediaDependencyError
+from app.engines.ml_health import warmup_ml_health
 from app.jobs.runner import JobRunner
 from app.routers import api_router
 from app.storage.repository import ProjectRepository
@@ -24,6 +25,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        warmup_ml_health()
         yield
         jobs: JobRunner = app.state.jobs
         jobs.shutdown()

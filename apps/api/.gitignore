@@ -3,5 +3,12 @@ __pycache__/
 .pytest_cache/
 *.pyc
 data/
+models/
+.cache/
+*.onnx
+*.onnx.tmp
+*.pth
+*.pt
+*.th
 *.egg-info/
 .mypy_cache/

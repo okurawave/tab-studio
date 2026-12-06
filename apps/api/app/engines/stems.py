@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 import numpy as np
 
-from app.domain.models import StemRole
+from app.domain.models import SeparationBackend, StemRole
 from app.engines.dsp import (
     ensure_stereo,
     harmonic_percussive_masks,
@@ -15,6 +16,7 @@ from app.engines.dsp import (
     sos_filter,
     stft_complex,
 )
+from app.engines.ml_health import detect_torch_device
 from app.engines.optional_imports import optional_module
 
 logger = logging.getLogger(__name__)
@@ -44,15 +46,63 @@ _NPERSEG = 2048
 _HOP = 512
 
 
-def separate(audio: np.ndarray, sample_rate: int) -> tuple[dict[StemRole, np.ndarray], str, list[str]]:
-    """Return stem waveforms, the engine name, and any non-fatal warnings."""
+@dataclass(frozen=True)
+class SeparationOutcome:
+    stems: dict[StemRole, np.ndarray]
+    engine_name: str
+    warnings: list[str]
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+
+
+def separate_with_metadata(
+    audio: np.ndarray,
+    sample_rate: int,
+    backend: SeparationBackend = SeparationBackend.AUTO,
+) -> SeparationOutcome:
+    """Separate audio into stems while explicitly tracking fallback usage and reason."""
     stereo = ensure_stereo(audio)
-    warnings: list[str] = []
-    demucs = _separate_demucs(stereo, sample_rate)
-    if demucs is not None:
-        return demucs, "demucs", warnings
-    warnings.append("Stem separation used the deterministic DSP fallback because demucs is not available.")
-    return separate_dsp(stereo, sample_rate), "dsp-mid-side-hpss", warnings
+    if backend == SeparationBackend.DSP:
+        return SeparationOutcome(
+            stems=separate_dsp(stereo, sample_rate),
+            engine_name="dsp-mid-side-hpss",
+            warnings=[],
+            fallback_used=False,
+            fallback_reason=None,
+        )
+
+    demucs_stems, failure_reason = _separate_demucs(stereo, sample_rate)
+    if demucs_stems is not None:
+        return SeparationOutcome(
+            stems=demucs_stems,
+            engine_name="demucs",
+            warnings=[],
+            fallback_used=False,
+            fallback_reason=None,
+        )
+
+    reason = (
+        f"StemSeparation: demucs unavailable ({failure_reason}); fell back to dsp-mid-side-hpss."
+        if failure_reason
+        else "StemSeparation: demucs is not available; fell back to dsp-mid-side-hpss."
+    )
+    return SeparationOutcome(
+        stems=separate_dsp(stereo, sample_rate),
+        engine_name="dsp-mid-side-hpss",
+        warnings=[reason],
+        fallback_used=True,
+        fallback_reason=reason,
+    )
+
+
+def separate(
+    audio: np.ndarray,
+    sample_rate: int,
+    backend: SeparationBackend = SeparationBackend.AUTO,
+) -> tuple[dict[StemRole, np.ndarray], str, list[str]]:
+    """Return stem waveforms, the engine name, and any non-fatal warnings."""
+    outcome = separate_with_metadata(audio, sample_rate, backend=backend)
+    return outcome.stems, outcome.engine_name, outcome.warnings
 
 
 def separate_dsp(audio: np.ndarray, sample_rate: int) -> dict[StemRole, np.ndarray]:
@@ -102,12 +152,18 @@ def separate_dsp(audio: np.ndarray, sample_rate: int) -> dict[StemRole, np.ndarr
     }
 
 
-def _separate_demucs(audio: np.ndarray, sample_rate: int) -> dict[StemRole, np.ndarray] | None:
+def _separate_demucs(audio: np.ndarray, sample_rate: int) -> tuple[dict[StemRole, np.ndarray] | None, str | None]:
     pretrained = optional_module("demucs.pretrained")
     apply_module = optional_module("demucs.apply")
     torch = optional_module("torch")
     if pretrained is None or apply_module is None or torch is None:
-        return None
+        missing: list[str] = []
+        if pretrained is None or apply_module is None:
+            missing.append("demucs")
+        if torch is None:
+            missing.append("torch")
+        return None, f"{', '.join(missing)} not installed"
+    device = detect_torch_device()
     try:
         model_name = "htdemucs_6s"
         try:
@@ -116,6 +172,8 @@ def _separate_demucs(audio: np.ndarray, sample_rate: int) -> dict[StemRole, np.n
             model_name = "htdemucs"
             model = pretrained.get_model(model_name)
         model.eval()
+        if hasattr(model, "to"):
+            model = model.to(device)
         waveform = torch.tensor(np.ascontiguousarray(audio.T), dtype=torch.float32)
         model_rate = int(getattr(model, "samplerate", 44100))
         if sample_rate != model_rate:
@@ -125,7 +183,7 @@ def _separate_demucs(audio: np.ndarray, sample_rate: int) -> dict[StemRole, np.n
         std = reference.std().clamp_min(1e-8)
         waveform = (waveform - reference.mean()) / std
         with torch.no_grad():
-            sources = apply_module.apply_model(model, waveform[None], device="cpu", progress=False)[0]
+            sources = apply_module.apply_model(model, waveform[None], device=device, progress=False)[0]
         scale = float(std)
         bias = float(reference.mean())
         named: dict[str, np.ndarray] = {}
@@ -135,10 +193,10 @@ def _separate_demucs(audio: np.ndarray, sample_rate: int) -> dict[StemRole, np.n
             if sample_rate != model_rate:
                 stem = resample_audio(stem, model_rate, sample_rate)
             named[name] = match_length(ensure_stereo(stem), audio.shape[0])
-        return _map_demucs(named, audio)
-    except Exception:
-        logger.exception("demucs separation failed; falling back to DSP")
-        return None
+        return _map_demucs(named, audio), None
+    except Exception as exc:
+        logger.exception("demucs separation failed on %s; falling back to DSP", device)
+        return None, f"demucs execution failed on {device}: {exc}"
 
 
 def _map_demucs(sources: dict[str, np.ndarray], full_mix: np.ndarray) -> dict[StemRole, np.ndarray]:

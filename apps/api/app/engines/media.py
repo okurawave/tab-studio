@@ -28,7 +28,14 @@ class MediaDependencyError(Exception):
 
 
 def read_wav(path: Path) -> tuple[np.ndarray, int]:
-    """Read a WAV file with the standard library, falling back to scipy for other PCM widths."""
+    """Read an audio file via soundfile when available, falling back to wave/scipy."""
+    sf = optional_module("soundfile")
+    if sf is not None:
+        try:
+            data, sample_rate = sf.read(str(path), dtype="float32", always_2d=True)
+            return ensure_stereo(data), int(sample_rate)
+        except Exception:
+            pass
     try:
         return _read_wav_stdlib(path)
     except (wave.Error, EOFError, ValueError):
@@ -175,6 +182,13 @@ def ingest_upload(source: Path, audio_destination: Path) -> tuple[int, bool, Vid
         audio, sample_rate = read_wav(source)
         write_wav(audio_destination, audio, sample_rate)
         return sample_rate, False, None
+    if suffix in {".flac", ".ogg", ".aiff", ".aif"} and not has_video and optional_module("soundfile") is not None:
+        try:
+            audio, sample_rate = read_wav(source)
+            write_wav(audio_destination, audio, sample_rate)
+            return sample_rate, False, None
+        except Exception:
+            pass
     if suffix not in AUDIO_EXTENSIONS | VIDEO_EXTENSIONS:
         if not ffmpeg_available():
             raise MediaDependencyError(
@@ -199,7 +213,7 @@ def download_youtube_audio(url: str, destination_wav: Path) -> str:
     if yt_dlp is None:
         raise MediaDependencyError(
             "yt-dlp is not installed, so YouTube import is unavailable. "
-            "Install the optional ml extras: pip install 'tabstudio-api[ml]'.",
+            "Install the optional youtube or ml extra: pip install -e '.[youtube]' or pip install -e '.[ml]'.",
             status_code=503,
         )
     if not ffmpeg_available():

@@ -1,21 +1,97 @@
-import { Music, Sparkles, Upload, Youtube } from 'lucide-react';
+import { AlertTriangle, Music, Sparkles, Upload, Youtube } from 'lucide-react';
 import { useState, type DragEvent } from 'react';
-import type { InstrumentKind } from '../types/domain';
-import { sourceTypeLabel } from '../utils/labels';
+import type {
+  InstrumentKind,
+  MlRuntimeHealth,
+  SeparationBackend,
+  TranscriptionBackend,
+} from '../types/domain';
+import {
+  separationBackendLabel,
+  sourceTypeLabel,
+  transcriptionBackendLabel,
+} from '../utils/labels';
 import { formatClock } from '../utils/music';
 import { useStudioStore } from '../store/useStudioStore';
 
 const CAPABILITY_KEYS = [
   ['demucs', 'demucs'],
-  ['basicPitch', 'basicPitch'],
+  ['basicPitch', 'Basic Pitch ONNX'],
   ['ytDlp', 'yt-dlp'],
   ['librosa', 'librosa'],
   ['ffmpeg', 'ffmpeg'],
 ] as const;
 
+const TRANSCRIPTION_BACKENDS: readonly TranscriptionBackend[] = ['auto', 'basic-pitch-onnx', 'dsp'];
+const SEPARATION_BACKENDS: readonly SeparationBackend[] = ['auto', 'demucs', 'dsp'];
+
+function parseTranscriptionBackend(value: string): TranscriptionBackend {
+  if (value === 'basic-pitch-onnx' || value === 'dsp') {
+    return value;
+  }
+  return 'auto';
+}
+
+function parseSeparationBackend(value: string): SeparationBackend {
+  if (value === 'demucs' || value === 'dsp') {
+    return value;
+  }
+  return 'auto';
+}
+
+function capabilityBadgeMeta(
+  key: (typeof CAPABILITY_KEYS)[number][0],
+  enabled: boolean,
+  mlRuntime: MlRuntimeHealth | null,
+): { tone: 'ok' | 'warn' | 'muted'; detail: string; suffix: string } {
+  if (key === 'basicPitch' && mlRuntime) {
+    const bp = mlRuntime.transcription;
+    if (bp.inferenceVerified) {
+      return {
+        tone: 'ok',
+        detail: `ONNX推論検証済み (${bp.device})${bp.modelPath ? ` · ${bp.modelPath}` : ''}`,
+        suffix: ` (${bp.device})`,
+      };
+    }
+    if (bp.packageAvailable) {
+      return {
+        tone: 'warn',
+        detail: bp.reason ?? 'ONNXモデル未準備のためDSPにフォールバックします',
+        suffix: bp.onnxModelReady ? ' (未検証)' : ' (未取得)',
+      };
+    }
+    return {
+      tone: 'muted',
+      detail: bp.reason ?? 'onnxruntime 未導入 (DSPフォールバック)',
+      suffix: '',
+    };
+  }
+  if (key === 'demucs' && mlRuntime) {
+    const sep = mlRuntime.separation;
+    if (sep.packageAvailable && sep.inferenceVerified) {
+      return {
+        tone: sep.modelReady ? 'ok' : 'warn',
+        detail: sep.reason ?? `Demucs準備済み (${sep.device})`,
+        suffix: ` (${sep.device})`,
+      };
+    }
+    return {
+      tone: 'muted',
+      detail: sep.reason ?? 'demucs 未導入 (DSPフォールバック)',
+      suffix: '',
+    };
+  }
+  return {
+    tone: enabled ? 'ok' : 'muted',
+    detail: enabled ? '利用可能' : '未導入',
+    suffix: '',
+  };
+}
+
 export function LaunchScreen() {
   const backendOnline = useStudioStore((state) => state.backendOnline);
   const capabilities = useStudioStore((state) => state.capabilities);
+  const mlRuntime = useStudioStore((state) => state.mlRuntime);
   const projects = useStudioStore((state) => state.projectList);
   const loadDemo = useStudioStore((state) => state.loadDemo);
   const openProject = useStudioStore((state) => state.openProject);
@@ -29,9 +105,28 @@ export function LaunchScreen() {
   const [youtubeUrl, setYoutubeUrl] = useState('');
   const [instrumentKind, setInstrumentKind] = useState<InstrumentKind>('Guitar');
   const [stringCount, setStringCount] = useState(6);
+  const [transcriptionBackend, setTranscriptionBackend] = useState<TranscriptionBackend>('auto');
+  const [separationBackend, setSeparationBackend] = useState<SeparationBackend>('auto');
   const [dragging, setDragging] = useState(false);
 
-  const fields = { title, artist, instrumentKind, stringCount };
+  const fields = {
+    title,
+    artist,
+    instrumentKind,
+    stringCount,
+    transcriptionBackend,
+    separationBackend,
+  };
+
+  const mlNotices: string[] = [];
+  if (backendOnline && mlRuntime) {
+    if (!mlRuntime.transcription.inferenceVerified && mlRuntime.transcription.reason) {
+      mlNotices.push(`採譜 ML: ${mlRuntime.transcription.reason}`);
+    }
+    if (!mlRuntime.separation.inferenceVerified && mlRuntime.separation.reason) {
+      mlNotices.push(`音源分離 ML: ${mlRuntime.separation.reason}`);
+    }
+  }
 
   const onDrop = (event: DragEvent<HTMLLabelElement>): void => {
     event.preventDefault();
@@ -60,17 +155,44 @@ export function LaunchScreen() {
           </span>
           {CAPABILITY_KEYS.map(([key, label]) => {
             const enabled = capabilities ? capabilities[key] : false;
+            const meta = capabilityBadgeMeta(key, enabled, mlRuntime);
+            const toneClass =
+              meta.tone === 'ok'
+                ? 'border-studio-ok/40 text-studio-ok'
+                : meta.tone === 'warn'
+                  ? 'border-studio-warn/50 bg-studio-warn/10 text-studio-warn'
+                  : 'border-studio-line text-studio-muted';
             return (
               <span
                 key={key}
-                className={`rounded-full border px-2 py-1 ${enabled ? 'border-studio-ok/40 text-studio-ok' : 'border-studio-line text-studio-muted'}`}
+                data-testid={`capability-${key}`}
+                title={meta.detail}
+                className={`rounded-full border px-2 py-1 ${toneClass}`}
               >
                 {label}
+                {meta.suffix}
               </span>
             );
           })}
         </div>
       </header>
+
+      {mlNotices.length > 0 ? (
+        <div
+          data-testid="ml-runtime-notice"
+          className="flex items-start gap-2 rounded-lg border border-studio-warn/40 bg-studio-warn/10 px-3 py-2 text-xs text-studio-warn"
+        >
+          <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+          <div className="space-y-0.5">
+            <p className="font-medium">一部の ML バックエンドが未検証・未導入のため、該当ステージは DSP にフォールバックします。</p>
+            {mlNotices.map((notice) => (
+              <p key={notice} className="text-studio-muted">
+                {notice}
+              </p>
+            ))}
+          </div>
+        </div>
+      ) : null}
 
       {lastError ? (
         <div role="alert" className="flex items-start justify-between gap-3 rounded-lg border border-studio-warn/40 bg-studio-warn/10 px-3 py-2 text-sm">
@@ -110,7 +232,7 @@ export function LaunchScreen() {
           <button
             type="button"
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-studio-accent px-4 py-3 font-medium text-studio-bg"
-            onClick={() => void loadDemo(instrumentKind)}
+            onClick={() => void loadDemo(instrumentKind, { transcriptionBackend, separationBackend })}
           >
             <Sparkles size={18} />
             デモ曲で試す
@@ -149,6 +271,38 @@ export function LaunchScreen() {
                 {[4, 5, 6, 7, 8].map((count) => (
                   <option key={count} value={count}>
                     {count}弦
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="text-xs text-studio-muted">
+              採譜エンジン
+              <select
+                aria-label="採譜エンジン"
+                className="mt-1 w-full rounded-md border border-studio-line bg-studio-bg px-2 py-1.5 text-xs text-studio-text"
+                value={transcriptionBackend}
+                onChange={(event) => setTranscriptionBackend(parseTranscriptionBackend(event.target.value))}
+              >
+                {TRANSCRIPTION_BACKENDS.map((option) => (
+                  <option key={option} value={option}>
+                    {transcriptionBackendLabel(option)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="text-xs text-studio-muted">
+              音源分離
+              <select
+                aria-label="音源分離"
+                className="mt-1 w-full rounded-md border border-studio-line bg-studio-bg px-2 py-1.5 text-xs text-studio-text"
+                value={separationBackend}
+                onChange={(event) => setSeparationBackend(parseSeparationBackend(event.target.value))}
+              >
+                {SEPARATION_BACKENDS.map((option) => (
+                  <option key={option} value={option}>
+                    {separationBackendLabel(option)}
                   </option>
                 ))}
               </select>

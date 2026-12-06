@@ -6,7 +6,16 @@ from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 
-from app.domain.models import InstrumentKind, Project, SourceType, utcnow
+from app.domain.models import (
+    AnalysisOptions,
+    InstrumentKind,
+    Project,
+    SeparationBackend,
+    SourceType,
+    TranscriptionBackend,
+    utcnow,
+)
+from app.jobs.runner import default_analysis_options
 from app.engines.media import (
     MediaDependencyError,
     download_youtube_audio,
@@ -56,9 +65,12 @@ async def import_file(
     artist: str | None = Form(default=None),
     instrumentKind: str | None = Form(default=None),
     stringCount: int | None = Form(default=None),
+    transcriptionBackend: str | None = Form(default=None),
+    separationBackend: str | None = Form(default=None),
 ) -> ProjectJobResponse:
     if stringCount is not None and not 4 <= stringCount <= 8:
         raise HTTPException(status_code=422, detail="stringCount must be between 4 and 8.")
+    options = _resolve_analysis_options(transcriptionBackend, separationBackend)
     payload = await file.read()
     if not payload:
         raise HTTPException(status_code=422, detail="The uploaded file is empty.")
@@ -78,11 +90,12 @@ async def import_file(
             string_count=stringCount,
             keep_original=True,
         )
-    return _start(request, project)
+    return _start(request, project, options)
 
 
 @router.post("/import/youtube", response_model=ProjectJobResponse, status_code=201)
 def import_youtube(body: YouTubeImport, request: Request) -> ProjectJobResponse:
+    options = _resolve_analysis_options(body.transcription_backend, body.separation_backend)
     repo = get_repo(request)
     probe = make_project(
         title=body.title or "YouTube import",
@@ -111,7 +124,7 @@ def import_youtube(body: YouTubeImport, request: Request) -> ProjectJobResponse:
     write_wav(repo.stem_path(probe.project_id, probe.stems[0].stem_id), audio, sample_rate)
     repo.save(probe)
     del root
-    return _start(request, probe)
+    return _start(request, probe, options)
 
 
 @router.post("/demo", response_model=ProjectJobResponse, status_code=201)
@@ -123,6 +136,7 @@ async def create_demo(request: Request) -> ProjectJobResponse:
             payload = DemoCreate.model_validate_json(raw)
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Invalid demo request: {exc}") from exc
+    options = _resolve_analysis_options(payload.transcription_backend, payload.separation_backend)
     kind = payload.instrument_kind or InstrumentKind.GUITAR
     audio, sample_rate = synthesize_demo(instrument_kind=kind)
     repo = get_repo(request)
@@ -140,7 +154,7 @@ async def create_demo(request: Request) -> ProjectJobResponse:
     write_wav(repo.audio_path(project.project_id), audio, sample_rate)
     write_wav(repo.stem_path(project.project_id, project.stems[0].stem_id), audio, sample_rate)
     repo.save(project)
-    return _start(request, project)
+    return _start(request, project, options)
 
 
 @router.get("/{project_id}", response_model=Project)
@@ -233,7 +247,48 @@ def _project_from_source(
     return placeholder
 
 
-def _start(request: Request, project: Project) -> ProjectJobResponse:
-    job = get_jobs(request).start(project.project_id)
+def _resolve_analysis_options(
+    transcription_backend: TranscriptionBackend | str | None,
+    separation_backend: SeparationBackend | str | None,
+) -> AnalysisOptions:
+    defaults = default_analysis_options()
+    if transcription_backend is None:
+        resolved_transcription = defaults.transcription_backend
+    elif isinstance(transcription_backend, TranscriptionBackend):
+        resolved_transcription = transcription_backend
+    else:
+        try:
+            resolved_transcription = TranscriptionBackend(transcription_backend.strip().lower())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="transcriptionBackend must be one of: auto, basic-pitch-onnx, dsp.",
+            ) from exc
+
+    if separation_backend is None:
+        resolved_separation = defaults.separation_backend
+    elif isinstance(separation_backend, SeparationBackend):
+        resolved_separation = separation_backend
+    else:
+        try:
+            resolved_separation = SeparationBackend(separation_backend.strip().lower())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="separationBackend must be one of: auto, demucs, dsp.",
+            ) from exc
+
+    return AnalysisOptions(
+        transcription_backend=resolved_transcription,
+        separation_backend=resolved_separation,
+    )
+
+
+def _start(
+    request: Request,
+    project: Project,
+    options: AnalysisOptions | None = None,
+) -> ProjectJobResponse:
+    job = get_jobs(request).start(project.project_id, options=options)
     fresh = load_project(get_repo(request), project.project_id)
     return ProjectJobResponse(project=fresh, job=job)
