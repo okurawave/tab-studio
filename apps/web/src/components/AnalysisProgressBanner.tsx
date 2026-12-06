@@ -1,3 +1,5 @@
+import { AlertTriangle } from 'lucide-react';
+import { useState } from 'react';
 import { ANALYSIS_STAGES, type AnalysisStage } from '../types/domain';
 import { analysisStageLabel, jobStatusLabel } from '../utils/labels';
 import { useStudioStore } from '../store/useStudioStore';
@@ -19,10 +21,24 @@ export function AnalysisProgressBanner() {
   const job = useStudioStore((state) => state.job);
   const cancelJob = useStudioStore((state) => state.cancelJob);
   const applyCandidate = useStudioStore((state) => state.applyCandidate);
+  const [detailsCollapsed, setDetailsCollapsed] = useState(false);
+
   if (!project) {
     return null;
   }
+
   const showJob = job && job.status !== 'Completed';
+  const analysisMeta = project.analysisMetadata ?? null;
+  const activeBackends =
+    (job?.activeBackends && Object.keys(job.activeBackends).length > 0 ? job.activeBackends : null) ??
+    analysisMeta?.activeBackends ??
+    {};
+  const fallbackReasons =
+    job?.fallbackReasons && job.fallbackReasons.length > 0
+      ? job.fallbackReasons
+      : analysisMeta?.fallbackReasons ?? [];
+  const fallbackUsed = Boolean(job?.fallbackUsed || analysisMeta?.fallbackUsed || fallbackReasons.length > 0);
+
   const tuningLocked = project.constraints.some((constraint) => constraint.isActive && constraint.constraintType === 'LockTuning');
   const capoLocked = project.constraints.some((constraint) => constraint.isActive && constraint.constraintType === 'LockCapo');
   const beatLocked = project.constraints.some((constraint) => constraint.isActive && constraint.constraintType === 'LockBeatGrid');
@@ -38,9 +54,38 @@ export function AnalysisProgressBanner() {
     }
     return false;
   });
-  if (!showJob && prompts.length === 0) {
+
+  if (!showJob && !fallbackUsed && prompts.length === 0) {
     return null;
   }
+
+  const backendBadges: Array<{ label: string; value: string; isFallback: boolean }> = [];
+  if (activeBackends.NoteTranscription) {
+    backendBadges.push({
+      label: '採譜',
+      value: activeBackends.NoteTranscription,
+      isFallback:
+        Boolean(job?.stageResults.NoteTranscription?.fallbackUsed) ||
+        fallbackReasons.some((reason) => reason.startsWith('NoteTranscription:')),
+    });
+  }
+  if (activeBackends.StemSeparation) {
+    backendBadges.push({
+      label: '分離',
+      value: activeBackends.StemSeparation,
+      isFallback:
+        Boolean(job?.stageResults.StemSeparation?.fallbackUsed) ||
+        fallbackReasons.some((reason) => reason.startsWith('StemSeparation:')),
+    });
+  }
+  if (activeBackends.RhythmAndStructure) {
+    backendBadges.push({
+      label: 'リズム',
+      value: activeBackends.RhythmAndStructure,
+      isFallback: false,
+    });
+  }
+
   return (
     <div className="space-y-2 border-b border-studio-line bg-studio-panel-2 px-3 py-2 text-xs">
       {showJob && job ? (
@@ -70,11 +115,58 @@ export function AnalysisProgressBanner() {
             })}
           </div>
           {job.error ? <p className="mt-1 text-studio-danger">{job.error}</p> : null}
-          {job.warnings.map((warning) => (
-            <p key={warning} className="mt-1 text-studio-muted">
-              {warning}
-            </p>
-          ))}
+          {job.warnings
+            .filter((warning) => !fallbackReasons.includes(warning))
+            .map((warning) => (
+              <p key={warning} className="mt-1 text-studio-muted">
+                {warning}
+              </p>
+            ))}
+        </div>
+      ) : null}
+      {fallbackUsed ? (
+        <div
+          role="status"
+          data-testid="fallback-warning-banner"
+          className="rounded-md border border-studio-warn/50 bg-studio-warn/10 px-2.5 py-1.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                data-testid="fallback-badge"
+                className="inline-flex items-center gap-1 rounded-full bg-studio-warn/20 px-2 py-0.5 font-medium text-studio-warn"
+              >
+                <AlertTriangle size={12} />
+                DSPフォールバック使用中
+              </span>
+              {backendBadges.map((item) => (
+                <span
+                  key={item.label}
+                  className={`rounded border px-1.5 py-0.5 ${
+                    item.isFallback
+                      ? 'border-studio-warn/40 text-studio-warn'
+                      : 'border-studio-line text-studio-muted'
+                  }`}
+                >
+                  {item.label}: {item.value}
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="text-studio-muted hover:text-studio-text"
+              onClick={() => setDetailsCollapsed((prev) => !prev)}
+            >
+              {detailsCollapsed ? '詳細を表示' : '詳細を隠す'}
+            </button>
+          </div>
+          {!detailsCollapsed && fallbackReasons.length > 0 ? (
+            <ul className="mt-1.5 space-y-0.5 text-studio-muted">
+              {fallbackReasons.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          ) : null}
         </div>
       ) : null}
       {prompts.map((hypothesis) => (

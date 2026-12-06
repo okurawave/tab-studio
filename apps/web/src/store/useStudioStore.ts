@@ -37,13 +37,16 @@ import type {
   ImportFileFields,
   InstrumentKind,
   InstrumentProfile,
+  MlRuntimeHealth,
   PeaksResponse,
   PracticeState,
   Project,
   ProjectSummary,
+  SeparationBackend,
   SpectrogramResponse,
   StemMixState,
   TabGenerationMode,
+  TranscriptionBackend,
   UiMode,
 } from '../types/domain';
 import { readCandidatePayload } from '../utils/hypothesis';
@@ -99,6 +102,7 @@ export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'offline';
 interface StudioData {
   backendOnline: boolean;
   capabilities: Capabilities | null;
+  mlRuntime: MlRuntimeHealth | null;
   backendVersion: string | null;
   projectList: ProjectSummary[];
   project: Project | null;
@@ -136,7 +140,10 @@ interface StudioActions {
   reset: () => void;
   bootstrap: () => Promise<void>;
   hydrate: (project: Project, trackId?: string | null) => void;
-  loadDemo: (instrumentKind?: InstrumentKind) => Promise<void>;
+  loadDemo: (
+    instrumentKind?: InstrumentKind,
+    backends?: { transcriptionBackend?: TranscriptionBackend; separationBackend?: SeparationBackend },
+  ) => Promise<void>;
   openProject: (projectId: string) => Promise<void>;
   importLocalFile: (file: File, fields: ImportFileFields) => Promise<void>;
   importYouTube: (url: string, fields: ImportFileFields) => Promise<void>;
@@ -225,6 +232,7 @@ function freshData(): StudioData {
   return {
     backendOnline: false,
     capabilities: null,
+    mlRuntime: null,
     backendVersion: null,
     projectList: [],
     project: null,
@@ -660,6 +668,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         set({
           backendOnline: true,
           capabilities: health.capabilities,
+          mlRuntime: health.mlRuntime ?? null,
           backendVersion: health.version,
           projectList: listed.projects,
         });
@@ -667,6 +676,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         set({
           backendOnline: false,
           capabilities: null,
+          mlRuntime: null,
           backendVersion: null,
           projectList: readLocalIndex(),
         });
@@ -687,10 +697,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
         fretBuffer: '',
       });
     },
-    loadDemo: async (instrumentKind) => {
+    loadDemo: async (instrumentKind, backends) => {
       if (get().backendOnline) {
         try {
-          const response = await createDemoProject({ title: 'デモ曲', instrumentKind });
+          const response = await createDemoProject({
+            title: 'デモ曲',
+            instrumentKind,
+            transcriptionBackend: backends?.transcriptionBackend,
+            separationBackend: backends?.separationBackend,
+          });
           adopt(response.project, response.job, preferredTrackId(response.project, instrumentKind));
           return;
         } catch (error) {
@@ -845,6 +860,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
           artist: fields.artist,
           instrumentKind: fields.instrumentKind,
           stringCount: fields.stringCount,
+          transcriptionBackend: fields.transcriptionBackend,
+          separationBackend: fields.separationBackend,
         });
         adopt(response.project, response.job, preferredTrackId(response.project, fields.instrumentKind));
       } catch (error) {

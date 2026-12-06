@@ -7,9 +7,11 @@ import type {
   JobStatus,
   ReviewStatus,
   SectionKind,
+  SeparationBackend,
   SourceType,
   StemRole,
   TabGenerationMode,
+  TranscriptionBackend,
 } from '../types/domain';
 
 export type ConfidenceTone = 'low' | 'mid' | 'high' | 'confirmed';
@@ -304,6 +306,38 @@ export function confidenceToneClass(tone: ConfidenceTone, highlight: boolean): s
       return 'fill-studio-text text-studio-text';
     default: {
       const _exhaustive: never = tone;
+      return _exhaustive;
+    }
+  }
+}
+
+export function transcriptionBackendLabel(backend: TranscriptionBackend): string {
+  switch (backend) {
+    case 'auto':
+      return '自動 (ONNX 優先)';
+    case 'basic-pitch-onnx':
+      return 'Basic Pitch (ONNX)';
+    case 'dsp':
+      return 'DSP (フォールバック)';
+    default: {
+      const _exhaustive: never = backend;
+      return _exhaustive;
+    }
+  }
+}
+
+export function separationBackendLabel(backend: SeparationBackend): string {
+  switch (backend) {
+    case 'auto':
+      return '自動 (Demucs 優先)';
+    case 'demucs':
+      return 'Demucs (ML)';
+    case 'dsp':
+      return 'DSP (Mid/Side HPSS)';
+    case 'none':
+      return '分離なし (原音をギター)';
+    default: {
+      const _exhaustive: never = backend;
       return _exhaustive;
     }
   }

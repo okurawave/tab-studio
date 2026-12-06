@@ -23,6 +23,7 @@ from app.domain.models import (
     TranscriptionHypothesis,
 )
 from app.engines.dsp import NOTE_NAMES, ensure_stereo
+from app.engines.optional_imports import optional_module
 
 MIN_BPM = 70.0
 MAX_BPM = 180.0
@@ -53,16 +54,32 @@ class RhythmDraft:
     chords: list[ChordDraft] = field(default_factory=list)
     sections: list[SectionDraft] = field(default_factory=list)
     tempo_confidence: float = 0.5
+    engine_name: str = "autocorrelation-chroma"
 
 
 def analyze_rhythm(audio: np.ndarray, sample_rate: int) -> RhythmDraft:
     stereo = ensure_stereo(audio)
     mono = stereo.mean(axis=1).astype(np.float32)
     duration_s = len(mono) / sample_rate
-    envelope, frame_rate = _onset_envelope(mono, sample_rate)
-    if len(envelope) < 8 or duration_s < 0.4:
+    if duration_s < 0.4 or float(np.max(np.abs(mono))) < 1e-6:
         return _fallback(duration_s)
-    bpm, beat_times, confidence = _track_beats(envelope, frame_rate, duration_s)
+    librosa = optional_module("librosa")
+    engine_name = "autocorrelation-chroma"
+    if librosa is not None:
+        tracked = _track_beats_librosa(librosa, mono, sample_rate, duration_s)
+        if tracked is not None:
+            bpm, beat_times, confidence = tracked
+            engine_name = "librosa-beat-chroma"
+        else:
+            envelope, frame_rate = _onset_envelope(mono, sample_rate)
+            if len(envelope) < 8:
+                return _fallback(duration_s)
+            bpm, beat_times, confidence = _track_beats(envelope, frame_rate, duration_s)
+    else:
+        envelope, frame_rate = _onset_envelope(mono, sample_rate)
+        if len(envelope) < 8:
+            return _fallback(duration_s)
+        bpm, beat_times, confidence = _track_beats(envelope, frame_rate, duration_s)
     numerator, denominator = _time_signature(mono, sample_rate, beat_times)
     chords = _estimate_chords(mono, sample_rate, beat_times, numerator, duration_s)
     sections = _estimate_sections(mono, sample_rate, beat_times, numerator, duration_s)
@@ -74,6 +91,7 @@ def analyze_rhythm(audio: np.ndarray, sample_rate: int) -> RhythmDraft:
         chords=chords,
         sections=sections,
         tempo_confidence=confidence,
+        engine_name=engine_name,
     )
 
 
@@ -81,7 +99,7 @@ def apply_rhythm(project: Project, audio: np.ndarray, sample_rate: int) -> str:
     draft = analyze_rhythm(audio, sample_rate)
     _write_timeline(project, draft)
     _replace_beat_hypotheses(project, draft)
-    return "autocorrelation-chroma"
+    return draft.engine_name
 
 
 def adjust_beat_grid(
@@ -340,22 +358,85 @@ def _spectral_flux(magnitude: np.ndarray) -> np.ndarray:
     return delta.mean(axis=0).astype(np.float32)
 
 
+def _track_beats_librosa(
+    librosa,
+    mono: np.ndarray,
+    sample_rate: int,
+    duration_s: float,
+) -> tuple[float, list[float], float] | None:
+    hop = 512
+    try:
+        onset_env = librosa.onset.onset_strength(y=mono, sr=sample_rate, hop_length=hop)
+        if onset_env.size < 8 or float(np.max(onset_env)) <= 1e-8:
+            return None
+        tempo, beat_frames = librosa.beat.beat_track(
+            onset_envelope=onset_env,
+            sr=sample_rate,
+            hop_length=hop,
+            start_bpm=120.0,
+        )
+        raw_bpm = float(np.atleast_1d(tempo)[0])
+        if not np.isfinite(raw_bpm) or raw_bpm <= 0:
+            return None
+        while raw_bpm < MIN_BPM and raw_bpm * 2 <= MAX_BPM:
+            raw_bpm *= 2.0
+        while raw_bpm > MAX_BPM and raw_bpm / 2 >= MIN_BPM:
+            raw_bpm /= 2.0
+        bpm = float(np.clip(raw_bpm, MIN_BPM, MAX_BPM))
+        frame_rate = sample_rate / hop
+        norm_env = onset_env / (float(np.max(onset_env)) + 1e-8)
+        alignment = _alignment_score(norm_env.astype(np.float32), frame_rate, bpm)
+        beat_s = 60.0 / bpm
+        beat_times = librosa.frames_to_time(beat_frames, sr=sample_rate, hop_length=hop).tolist()
+        if beat_times:
+            first = float(beat_times[0])
+            while first > beat_s * 0.55:
+                first -= beat_s
+            while first < -1e-6:
+                first += beat_s
+        else:
+            phase = _best_phase(norm_env.astype(np.float32), frame_rate * beat_s)
+            first = phase / frame_rate
+            while first > beat_s * 0.55:
+                first -= beat_s
+        times: list[float] = []
+        cursor = first
+        while cursor < duration_s - 0.02:
+            times.append(0.0 if cursor < 1e-3 else float(cursor))
+            cursor += beat_s
+        if not times:
+            times = [0.0]
+        confidence = max(0.25, min(0.98, alignment))
+        return bpm, times, confidence
+    except Exception:
+        return None
+
+
 def _track_beats(envelope: np.ndarray, frame_rate: float, duration_s: float) -> tuple[float, list[float], float]:
     centered = envelope - float(np.mean(envelope))
     correlation = np.correlate(centered, centered, mode="full")
     correlation = correlation[len(correlation) // 2 :]
+    min_lag = max(2, int(np.floor(frame_rate * 60.0 / MAX_BPM)))
+    max_lag = min(len(correlation) - 2, int(np.ceil(frame_rate * 60.0 / MIN_BPM)))
     best_bpm = 120.0
     best_score = -1e18
-    for bpm in np.arange(MIN_BPM, MAX_BPM, 0.5):
-        lag = int(round(frame_rate * 60.0 / float(bpm)))
-        if lag <= 2 or lag + 2 >= len(correlation):
+    for lag in range(min_lag, max_lag + 1):
+        val = float(correlation[lag])
+        if val < correlation[lag - 1] or val < correlation[lag + 1]:
             continue
-        score = float(np.max(correlation[lag - 1 : lag + 2]))
-        if 95.0 <= bpm <= 145.0:
-            score *= 1.08
+        denom = float(correlation[lag - 1] - 2.0 * val + correlation[lag + 1])
+        delta = 0.5 * float(correlation[lag - 1] - correlation[lag + 1]) / denom if abs(denom) > 1e-12 else 0.0
+        refined_lag = lag + float(np.clip(delta, -0.5, 0.5))
+        bpm = float(frame_rate * 60.0 / refined_lag)
+        if bpm < MIN_BPM or bpm > MAX_BPM:
+            continue
+        score = val * (1.08 if 95.0 <= bpm <= 145.0 else 1.0)
         if score > best_score:
             best_score = score
-            best_bpm = float(bpm)
+            best_bpm = bpm
+    if best_score == -1e18 and max_lag >= min_lag:
+        fallback_lag = min_lag + int(np.argmax(correlation[min_lag : max_lag + 1]))
+        best_bpm = float(np.clip(frame_rate * 60.0 / max(fallback_lag, 1), MIN_BPM, MAX_BPM))
     candidates = [best_bpm]
     if best_bpm / 2 >= MIN_BPM:
         candidates.append(best_bpm / 2)
@@ -418,13 +499,14 @@ def _phase_energy(envelope: np.ndarray, period: float, phase: int) -> float:
 def _time_signature(mono: np.ndarray, sample_rate: int, beat_times: list[float]) -> tuple[int, int]:
     if len(beat_times) < 6:
         return 4, 4
-    envelope, frame_rate = _onset_envelope(mono, sample_rate)
-    energies = []
+    low = signal.sosfilt(signal.butter(2, 180.0, btype="lowpass", fs=sample_rate, output="sos"), mono)
+    window_samples = max(1, int(0.08 * sample_rate))
+    energies: list[float] = []
     for beat in beat_times:
-        frame = int(round(beat * frame_rate))
-        frame = min(max(frame, 0), len(envelope) - 1)
-        window = envelope[frame : frame + 2]
-        energies.append(float(np.max(window)) if window.size else 0.0)
+        start = max(0, int(round(beat * sample_rate)))
+        segment = low[start : start + window_samples]
+        energies.append(float(np.sqrt(np.mean(segment * segment))) if segment.size else 0.0)
+
     def accent(step: int) -> float:
         picked = energies[::step]
         return float(np.mean(picked)) if picked else 0.0
@@ -497,6 +579,20 @@ def _estimate_sections(
 
 
 def _chroma(mono: np.ndarray, sample_rate: int, hop: int = 1024) -> tuple[np.ndarray, np.ndarray]:
+    librosa = optional_module("librosa")
+    if librosa is not None and len(mono) >= 2048:
+        try:
+            chroma = librosa.feature.chroma_stft(
+                y=mono.astype(np.float32),
+                sr=sample_rate,
+                n_fft=4096,
+                hop_length=hop,
+            ).astype(np.float32)
+            norms = np.linalg.norm(chroma, axis=0, keepdims=True) + 1e-9
+            times = librosa.frames_to_time(np.arange(chroma.shape[1]), sr=sample_rate, hop_length=hop)
+            return chroma / norms, times
+        except Exception:
+            pass
     nperseg = 4096
     if len(mono) < nperseg:
         mono = np.pad(mono, (0, nperseg - len(mono)))

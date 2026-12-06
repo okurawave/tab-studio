@@ -2,6 +2,19 @@
 data/
 .venv/
 venv/
+.cache/
+models/
+
+# Cached ML model binaries
+*.onnx
+*.onnx.tmp
+*.pth
+*.pt
+*.th
+
+# Benchmark outputs and generated audio
+benchmarks/output/
+benchmarks/.cache/
 
 # Frontend
 node_modules/

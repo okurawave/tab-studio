@@ -17,23 +17,39 @@ AIと人間の共同採譜によって、YouTube動画や音声・動画ファ�
 
 API と Web は別プロセスです。Web の開発サーバーは `/api` を `http://127.0.0.1:8000` へプロキシします。
 
-### API
+### API（Python 3.11 / 3.12 対応）
+
+`librosa` と `soundfile` は標準依存に含まれます。Basic Pitch 採譜は TensorFlow に依存せず **ONNX Runtime**（`onnxruntime`）で動作します。
 
 ```bash
 cd apps/api
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[onnx,dev]"
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-任意の ML 拡張（`demucs` / `basic-pitch` / `librosa` / `yt-dlp` / `soundfile`）:
+任意の機能別 extras（必要なものだけ導入可能）:
 
-```bash
-pip install -e ".[ml]"
-```
+- **ONNX 採譜のみ（軽量・推奨）**: `pip install -e ".[onnx]"`（エイリアス: `.[transcription]`）
+  - 初回採譜時に Basic Pitch 公式 ONNX モデル（`nmp.onnx`）を `~/.cache/tab-studio/models/basic-pitch/nmp.onnx` へ自動キャッシュします。
+  - ローカル配置済みのモデルを使う場合は `TABSTUDIO_BASIC_PITCH_MODEL_PATH=/path/to/nmp.onnx` を指定します。
+- **音源分離（Demucs + PyTorch、`cuda` / `mps` / `cpu` 自動判別）**: `pip install -e ".[separation]"`
+  - CPU 専用マシンで CUDA 版 PyTorch の大容量ダウンロードを避けたい場合:
+    `pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[separation]"`
+- **YouTube 取り込み（`yt-dlp` 独立）**: `pip install -e ".[youtube]"`
+- **すべての ML / YouTube 拡張を一括導入**: `pip install -e ".[ml]"`
 
-`ffmpeg` が無い環境でも WAV の取り込みと解析は動きます。MP3 書き出しは WAV にフォールバックし、`X-Export-Fallback: wav` と `X-Export-Format: wav` を返します。
+バックエンド切替・環境変数:
+
+- `TABSTUDIO_TRANSCRIPTION_BACKEND`: `auto`（既定） / `basic-pitch-onnx` / `dsp`
+- `TABSTUDIO_SEPARATION_BACKEND`: `auto`（既定） / `demucs` / `dsp` / `none`（分離せず原音をギターステムとして渡す。`activeBackends.StemSeparation` は `none-bypass`。フォールバックではない）
+- `TABSTUDIO_ML_DEVICE`: `auto`（既定: `cuda` → `mps` → `cpu`） / `cuda` / `mps` / `cpu`
+- `TABSTUDIO_MODEL_CACHE_DIR` / `TABSTUDIO_BASIC_PITCH_MODEL_PATH` / `TABSTUDIO_BASIC_PITCH_AUTO_DOWNLOAD`
+
+`GET /api/v1/health` はパッケージ有無だけでなく、ONNX モデル準備状況・読み込み可否・軽量推論プローブ結果（`onnxModelReady`, `inferenceVerified`, `device`, `reason`）を返します。解析時に ML が利用できず DSP にフォールバックした場合は、レスポンスの `fallbackUsed` / `fallbackReasons` / `activeBackends` および Web UI の警告バナーに明示されます。
+
+`ffmpeg` が無い環境でも WAV / FLAC / OGG の取り込みと解析は動きます。MP3 書き出しは WAV にフォールバックし、`X-Export-Fallback: wav` と `X-Export-Format: wav` を返します。
 
 テスト:
 
@@ -58,3 +74,5 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+採譜ベンチマーク（`benchmarks/`）は `python -m benchmarks run --transcription-backend dsp --separation-backend none` のようにバックエンドを指定して実行できます。指標と手順は [benchmarks/README.md](benchmarks/README.md) を参照してください。

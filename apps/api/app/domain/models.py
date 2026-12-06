@@ -138,6 +138,32 @@ class FingeringSource(str, Enum):
     USER_CONFIRMED = "UserConfirmed"
 
 
+class TranscriptionBackend(str, Enum):
+    AUTO = "auto"
+    BASIC_PITCH_ONNX = "basic-pitch-onnx"
+    DSP = "dsp"
+
+
+class SeparationBackend(str, Enum):
+    AUTO = "auto"
+    DEMUCS = "demucs"
+    DSP = "dsp"
+    NONE = "none"
+
+
+class AnalysisOptions(CamelModel):
+    transcription_backend: TranscriptionBackend = TranscriptionBackend.AUTO
+    separation_backend: SeparationBackend = SeparationBackend.AUTO
+
+
+class AnalysisMetadata(CamelModel):
+    requested_backends: dict[str, str] = Field(default_factory=dict)
+    active_backends: dict[str, str] = Field(default_factory=dict)
+    fallback_used: bool = False
+    fallback_reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class VideoMeta(CamelModel):
     width: int
     height: int
@@ -340,12 +366,15 @@ class Project(CamelModel):
     constraints: list[UserConstraint] = Field(default_factory=list)
     edit_history: list[EditOperation] = Field(default_factory=list)
     practice_state: PracticeState = Field(default_factory=PracticeState)
+    analysis_metadata: AnalysisMetadata | None = None
 
 
 class StageResult(CamelModel):
     status: JobStatus
     duration_ms: float | None = None
     engine_name: str | None = None
+    fallback_used: bool = False
+    fallback_reason: str | None = None
 
 
 class AnalysisJob(CamelModel):
@@ -358,3 +387,7 @@ class AnalysisJob(CamelModel):
     warnings: list[str] = Field(default_factory=list)
     error: str | None = None
     stage_results: dict[str, StageResult] = Field(default_factory=dict)
+    requested_backends: dict[str, str] = Field(default_factory=dict)
+    active_backends: dict[str, str] = Field(default_factory=dict)
+    fallback_used: bool = False
+    fallback_reasons: list[str] = Field(default_factory=list)

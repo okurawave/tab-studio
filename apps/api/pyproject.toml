@@ -8,22 +8,41 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
     "pydantic>=2.0",
-    "numpy",
-    "scipy",
+    "numpy>=1.26",
+    "scipy>=1.11",
     "python-multipart",
+    "librosa>=0.10",
+    "soundfile>=0.12",
 ]
 
 [project.optional-dependencies]
+onnx = [
+    "onnxruntime>=1.17",
+]
+transcription = [
+    "onnxruntime>=1.17",
+]
+separation = [
+    "demucs>=4.0",
+    "torch>=2.2",
+    "torchaudio>=2.2",
+]
+youtube = [
+    "yt-dlp>=2024.1",
+]
 ml = [
-    "demucs",
-    "basic-pitch",
-    "librosa",
-    "yt-dlp",
-    "soundfile",
+    "onnxruntime>=1.17",
+    "demucs>=4.0",
+    "torch>=2.2",
+    "torchaudio>=2.2",
+    "yt-dlp>=2024.1",
 ]
 dev = [
     "pytest",
     "httpx",
+]
+benchmark = [
+    "pyguitarpro",
 ]
 
 [build-system]
