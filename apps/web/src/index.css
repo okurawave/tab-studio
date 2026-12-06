@@ -1,0 +1,68 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-studio-bg: #0e1116;
+  --color-studio-panel: #171b22;
+  --color-studio-panel-2: #222a36;
+  --color-studio-line: #343e4e;
+  --color-studio-text: #e8eef6;
+  --color-studio-muted: #93a0b3;
+  --color-studio-accent: #e0a15a;
+  --color-studio-accent-2: #79b8ff;
+  --color-studio-danger: #f07178;
+  --color-studio-warn: #e6b450;
+  --color-studio-ok: #86d6a2;
+  --font-sans: 'Avenir Next', 'Segoe UI', 'Hiragino Sans', 'Noto Sans JP', sans-serif;
+  --font-mono: 'ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-studio-bg);
+  color: var(--color-studio-text);
+  font-family: var(--font-sans);
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+input[type='range'] {
+  accent-color: var(--color-studio-accent);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #3a4454;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tab-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
