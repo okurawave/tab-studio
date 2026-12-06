@@ -86,7 +86,7 @@ import {
   upsertConstraint,
 } from './edits';
 import { applyHistory, captureHistory, historyToSnapshot, type HistorySlice } from './history';
-import { mergeServerFingering, preservePerformance } from './invariants';
+import { integrateServerBeatGrid, integrateServerFingering } from './invariants';
 import { deleteLocalProject, readLocalIndex, readLocalProject, writeLocalProject } from './localProjects';
 import { buildManualProject } from './manualProject';
 import { buildPeaksMap, buildSpectrogramMap } from './mediaSynth';
@@ -295,6 +295,10 @@ function mp3FallbackNotice(delivered: string): string {
   return `MP3 をエンコードできなかったため、${delivered.toUpperCase()} に切り替えて書き出しました。`;
 }
 
+function sameHistory(left: Project, right: Project): boolean {
+  return JSON.stringify(captureHistory(left)) === JSON.stringify(captureHistory(right));
+}
+
 function stageProgress(stage: AnalysisStage): number {
   switch (stage) {
     case 'Ingest':
@@ -466,6 +470,46 @@ export const useStudioStore = create<StudioState>((set, get) => {
     queueSave();
   };
 
+  const finishServerMerge = (
+    projectId: string,
+    revisionAfter: number,
+    undoAnchor: number,
+    merge: (latest: Project, localProgressed: boolean) => Project | null,
+    actionType: string,
+    description: string,
+  ): void => {
+    const latest = get().project;
+    if (!latest || latest.projectId !== projectId || get().undoStack.length < undoAnchor) {
+      return;
+    }
+    const merged = merge(latest, editRevision !== revisionAfter);
+    if (!merged || merged.projectId !== projectId || sameHistory(latest, merged)) {
+      return;
+    }
+    commitPrepared(latest, captureHistory(latest), merged, actionType, description);
+  };
+
+  const flushDirtyProject = async (): Promise<boolean> => {
+    if (!get().dirty) {
+      return true;
+    }
+    await get().saveProject();
+    if (!get().dirty && get().saveStatus === 'saved') {
+      return true;
+    }
+    if (get().saveStatus === 'error') {
+      const reason = get().lastError;
+      set({
+        lastError: reason
+          ? `${reason} 書き出しは中止しました。`
+          : '未保存の編集を保存できなかったため、書き出しを中止しました。',
+      });
+      return false;
+    }
+    set({ lastError: '未保存の編集をサーバーに保存できなかったため、書き出しを中止しました。' });
+    return false;
+  };
+
   const commit = (actionType: string, description: string, recipe: (project: Project) => Project | null): boolean => {
     const current = get().project;
     if (!current) {
@@ -504,14 +548,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
       jobId,
       (job) => {
         set({ job });
-        if (get().dirty) {
-          return;
-        }
         void getProject(projectId)
           .then((project) => {
-            if (get().project?.projectId === projectId && !get().dirty) {
-              publishProject(project);
+            if (get().project?.projectId !== projectId) {
+              return;
             }
+            // Keep unsaved note edits, but still cache stems that were not ready at open.
+            if (!get().dirty) {
+              publishProject(project);
+              void loadVisualization(project);
+            }
+            void preloadStems(project);
           })
           .catch(() => undefined);
       },
@@ -526,7 +573,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     }
     await Promise.all(
       project.stems.map(async (stem) => {
-        if (recallStemBuffer(stem.stemId)) {
+        if (!stem.ready || recallStemBuffer(stem.stemId)) {
           return;
         }
         try {
@@ -543,8 +590,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
     );
   };
 
+  let visualizationToken = 0;
+
   const loadVisualization = async (project: Project): Promise<void> => {
+    const token = (visualizationToken += 1);
     if (!get().backendOnline) {
+      if (token !== visualizationToken) {
+        return;
+      }
       set({ peaksByStem: buildPeaksMap(project), spectrogramByStem: buildSpectrogramMap(project) });
       return;
     }
@@ -572,7 +625,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
       }),
     );
-    if (get().project?.projectId === project.projectId) {
+    if (token === visualizationToken && get().project?.projectId === project.projectId) {
       set({ peaksByStem, spectrogramByStem });
     }
   };
@@ -1291,23 +1344,35 @@ export const useStudioStore = create<StudioState>((set, get) => {
       if (!local) {
         return;
       }
-      let next = local;
-      if (get().backendOnline) {
-        const track = local.tracks.find((item) => item.trackId === trackId);
-        if (track) {
-          try {
-            const response = await recomputeFingering(local.projectId, trackId, {
-              instrumentProfile: track.instrumentProfile,
-              mode: track.activeGenerationMode,
-              constraints: local.constraints,
-            });
-            next = mergeServerFingering(local, response);
-          } catch {
-            next = local;
-          }
-        }
+      const projectId = current.projectId;
+      commitPrepared(current, before, local, 'updateInstrument', '楽器プロファイルを更新');
+      const sent = get().project;
+      if (!sent || !get().backendOnline) {
+        return;
       }
-      commitPrepared(current, before, next, 'updateInstrument', '楽器プロファイルを更新');
+      const track = sent.tracks.find((item) => item.trackId === trackId);
+      if (!track) {
+        return;
+      }
+      const revisionAfter = editRevision;
+      const undoAnchor = get().undoStack.length;
+      try {
+        const response = await recomputeFingering(projectId, trackId, {
+          instrumentProfile: track.instrumentProfile,
+          mode: track.activeGenerationMode,
+          constraints: sent.constraints,
+        });
+        finishServerMerge(
+          projectId,
+          revisionAfter,
+          undoAnchor,
+          (latest, localProgressed) => integrateServerFingering(sent, latest, response, localProgressed),
+          'recomputeFingering',
+          'サーバーの運指を反映',
+        );
+      } catch {
+        // The local profile change is already on the undo stack.
+      }
     },
     setGenerationMode: (trackId, mode) => {
       commit('setGenerationMode', '運指モードを切り替え', (project) => setTrackGenerationMode(project, trackId, mode));
@@ -1333,28 +1398,41 @@ export const useStudioStore = create<StudioState>((set, get) => {
         return;
       }
       const before = captureHistory(current);
-      let next = applyCandidateToProject(current, hypothesisId, candidateId);
+      const next = applyCandidateToProject(current, hypothesisId, candidateId);
       if (!next) {
         set({ lastError: 'この候補は適用できません' });
         return;
       }
-      if (get().backendOnline && (hypothesis.targetType === 'Tuning' || hypothesis.targetType === 'Capo')) {
-        const trackId = hypothesis.targetId || next.tracks[0]?.trackId;
-        const track = trackId ? next.tracks.find((item) => item.trackId === trackId) : undefined;
-        if (trackId && track) {
-          try {
-            const response = await recomputeFingering(next.projectId, trackId, {
-              instrumentProfile: track.instrumentProfile,
-              mode: track.activeGenerationMode,
-              constraints: next.constraints,
-            });
-            next = mergeServerFingering(next, response);
-          } catch {
-            // Local fingering already respects confirmed notes.
-          }
-        }
-      }
+      const projectId = current.projectId;
       commitPrepared(current, before, next, 'applyCandidate', '候補を採用');
+      const sent = get().project;
+      if (!sent || !get().backendOnline || (hypothesis.targetType !== 'Tuning' && hypothesis.targetType !== 'Capo')) {
+        return;
+      }
+      const trackId = hypothesis.targetId || sent.tracks[0]?.trackId;
+      const track = trackId ? sent.tracks.find((item) => item.trackId === trackId) : undefined;
+      if (!trackId || !track) {
+        return;
+      }
+      const revisionAfter = editRevision;
+      const undoAnchor = get().undoStack.length;
+      try {
+        const response = await recomputeFingering(projectId, trackId, {
+          instrumentProfile: track.instrumentProfile,
+          mode: track.activeGenerationMode,
+          constraints: sent.constraints,
+        });
+        finishServerMerge(
+          projectId,
+          revisionAfter,
+          undoAnchor,
+          (latest, localProgressed) => integrateServerFingering(sent, latest, response, localProgressed),
+          'recomputeFingering',
+          'サーバーの運指を反映',
+        );
+      } catch {
+        // The local candidate is already committed.
+      }
     },
     adjustBeatGrid: async (request, lock) => {
       const current = get().project;
@@ -1391,19 +1469,27 @@ export const useStudioStore = create<StudioState>((set, get) => {
           }),
         };
       }
-      if (get().backendOnline) {
-        try {
-          const response = await adjustBeatGridRequest(current.projectId, request);
-          next = preservePerformance(current, {
-            ...next,
-            timelineSync: response.timelineSync,
-            tracks: response.tracks,
-          });
-        } catch {
-          // The local grid already keeps onsetMs and durationMs.
-        }
-      }
+      const projectId = current.projectId;
       commitPrepared(current, before, next, 'adjustBeatGrid', '拍グリッドを補正');
+      const sent = get().project;
+      if (!sent || !get().backendOnline) {
+        return;
+      }
+      const revisionAfter = editRevision;
+      const undoAnchor = get().undoStack.length;
+      try {
+        const response = await adjustBeatGridRequest(projectId, request);
+        finishServerMerge(
+          projectId,
+          revisionAfter,
+          undoAnchor,
+          (latest, localProgressed) => integrateServerBeatGrid(sent, latest, response, localProgressed),
+          'adjustBeatGrid',
+          'サーバーの拍グリッドを反映',
+        );
+      } catch {
+        // The local grid already keeps onsetMs and durationMs.
+      }
     },
     copySelectionToTrack: (targetTrackId) => {
       const ids = get().selectedEventIds;
@@ -1478,12 +1564,18 @@ export const useStudioStore = create<StudioState>((set, get) => {
     setHelpOpen: (open) => set({ helpOpen: open }),
     dismissError: () => set({ lastError: null }),
     exportGp5File: async () => {
-      const project = get().project;
-      if (!project) {
+      if (!get().project) {
         return;
       }
       if (!get().backendOnline) {
         set({ lastError: 'Guitar Pro（.gp5）の書き出しには解析バックエンドが必要です。MIDI かプロジェクト JSON はローカルでも書き出せます。' });
+        return;
+      }
+      if (!(await flushDirtyProject())) {
+        return;
+      }
+      const project = get().project;
+      if (!project) {
         return;
       }
       try {
@@ -1494,11 +1586,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
     },
     exportMidiFile: async () => {
-      const project = get().project;
-      if (!project) {
+      if (!get().project) {
         return;
       }
       if (get().backendOnline) {
+        if (!(await flushDirtyProject())) {
+          return;
+        }
+        const project = get().project;
+        if (!project) {
+          return;
+        }
         try {
           const result = await exportMidiRequest(project.projectId);
           triggerDownload(result.blob, result.filename === 'download' ? `${fileSlug(project.title)}.mid` : result.filename);
@@ -1507,14 +1605,24 @@ export const useStudioStore = create<StudioState>((set, get) => {
           set({ lastError: `${errorText(error, 'サーバーの MIDI 書き出しに失敗しました')} ローカル MIDI を書き出します。` });
         }
       }
-      triggerDownload(midiBlob(project), `${fileSlug(project.title)}.mid`);
-    },
-    exportAudioFile: async (request) => {
       const project = get().project;
       if (!project) {
         return;
       }
+      triggerDownload(midiBlob(project), `${fileSlug(project.title)}.mid`);
+    },
+    exportAudioFile: async (request) => {
+      if (!get().project) {
+        return;
+      }
       if (get().backendOnline) {
+        if (!(await flushDirtyProject())) {
+          return;
+        }
+        const project = get().project;
+        if (!project) {
+          return;
+        }
         try {
           const result = await exportAudioRequest(project.projectId, request);
           const delivered = result.exportFormat ?? deliveredAudioFormat(result.contentType, result.filename, request.format);
@@ -1529,17 +1637,27 @@ export const useStudioStore = create<StudioState>((set, get) => {
           set({ lastError: `${errorText(error, '音声を書き出せませんでした')} TAB 合成の WAV を書き出します。` });
         }
       }
+      const project = get().project;
+      if (!project) {
+        return;
+      }
       if (request.format === 'mp3') {
         set({ lastError: 'MP3 エンコードには ffmpeg のあるバックエンドが必要なため、WAV で書き出しました。' });
       }
       triggerDownload(renderTabPreviewWav(project), `${fileSlug(project.title)}.wav`);
     },
     exportJsonFile: async () => {
-      const project = get().project;
-      if (!project) {
+      if (!get().project) {
         return;
       }
       if (get().backendOnline) {
+        if (!(await flushDirtyProject())) {
+          return;
+        }
+        const project = get().project;
+        if (!project) {
+          return;
+        }
         try {
           const result = await exportProjectJson(project.projectId);
           triggerDownload(result.blob, result.filename === 'download' ? `${fileSlug(project.title)}.tabstudio.json` : result.filename);
@@ -1547,6 +1665,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
         } catch (error) {
           set({ lastError: `${errorText(error, 'サーバーから書き出せませんでした')} この画面のプロジェクトを保存します。` });
         }
+      }
+      const project = get().project;
+      if (!project) {
+        return;
       }
       const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' });
       triggerDownload(blob, `${fileSlug(project.title)}.tabstudio.json`);

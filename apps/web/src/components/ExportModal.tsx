@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import type { ExportAudioFormat, ExportAudioMode } from '../types/domain';
+import { audibleStemGains } from '../audio/stemMix';
 import { useStudioStore } from '../store/useStudioStore';
+import type { ExportAudioFormat, ExportAudioMode } from '../types/domain';
 
 export function ExportModal() {
   const open = useStudioStore((state) => state.exportOpen);
@@ -17,7 +18,6 @@ export function ExportModal() {
   if (!open || !project) {
     return null;
   }
-  const gains = Object.fromEntries(project.stems.map((stem) => [stem.stemId, project.practiceState.stemMix[stem.stemId]?.gain ?? 1]));
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center bg-black/55 p-4" role="presentation" onClick={() => setExportOpen(false)}>
       <div role="dialog" aria-modal="true" aria-label="書き出し" className="w-full max-w-lg rounded-2xl border border-studio-line bg-studio-panel p-4" onClick={(event) => event.stopPropagation()}>
@@ -75,14 +75,15 @@ export function ExportModal() {
             <button
               type="button"
               className="mt-2 rounded bg-studio-accent px-3 py-1 text-sm text-studio-bg"
-              onClick={() =>
+              onClick={() => {
+                const current = useStudioStore.getState().project ?? project;
                 void exportAudioFile({
                   mode,
                   format,
-                  stemId: mode === 'stem' ? stemId || project.stems[0]?.stemId : undefined,
-                  stemGains: mode === 'custom_mix' ? gains : undefined,
-                })
-              }
+                  stemId: mode === 'stem' ? stemId || current.stems[0]?.stemId : undefined,
+                  stemGains: mode === 'custom_mix' ? audibleStemGains(current) : undefined,
+                });
+              }}
             >
               音声を書き出す
             </button>
@@ -98,14 +99,18 @@ export function ExportModal() {
 }
 
 function audioMode(value: string): ExportAudioMode {
-  switch (value) {
+  const mode: ExportAudioMode =
+    value === 'stem' || value === 'backing_no_guitar' || value === 'custom_mix' ? value : 'backing_no_guitar';
+  switch (mode) {
     case 'stem':
       return 'stem';
     case 'backing_no_guitar':
       return 'backing_no_guitar';
     case 'custom_mix':
       return 'custom_mix';
-    default:
-      return 'backing_no_guitar';
+    default: {
+      const _exhaustive: never = mode;
+      return _exhaustive;
+    }
   }
 }

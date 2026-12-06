@@ -1,6 +1,7 @@
 import type { AudioStem, PracticeState, Project, Track } from '../types/domain';
 import { bpmAtMs, midiToFrequency } from '../utils/music';
 import { recallStemBuffer } from './bufferCache';
+import { stemIsAudible } from './stemMix';
 import { createPluckBuffer, hashSeed } from './TabSynth';
 
 export interface EngineBinding {
@@ -27,16 +28,6 @@ function cancelFrame(handle: number): void {
     return;
   }
   clearTimeout(handle);
-}
-
-function stemAudible(stemId: string, practice: PracticeState): boolean {
-  const mix = practice.stemMix;
-  const entry = mix[stemId] ?? { gain: 1, muted: false, solo: false };
-  if (entry.muted) {
-    return false;
-  }
-  const anySolo = Object.values(mix).some((item) => item.solo);
-  return !anySolo || entry.solo;
 }
 
 export class AudioEngine {
@@ -324,7 +315,7 @@ export class AudioEngine {
       if (!gain || !entry) {
         continue;
       }
-      gain.gain.value = stemAudible(stem.stemId, practice) ? entry.gain : 0;
+      gain.gain.value = stemIsAudible(stem.stemId, practice) ? entry.gain : 0;
     }
     if (this.tabGain) {
       this.tabGain.gain.value = practice.tabSynthMuted ? 0 : practice.tabSynthGain;
@@ -431,7 +422,7 @@ export class AudioEngine {
     for (const stem of project.stems) {
       const buffer = recallStemBuffer(stem.stemId);
       const gain = this.stemGains.get(stem.stemId);
-      if (!buffer || !gain || !stemAudible(stem.stemId, project.practiceState)) {
+      if (!buffer || !gain || !stemIsAudible(stem.stemId, project.practiceState)) {
         continue;
       }
       if (direct) {
