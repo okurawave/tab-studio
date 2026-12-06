@@ -3,6 +3,10 @@ data/
 .venv/
 venv/
 
+# Benchmark outputs and generated audio
+benchmarks/output/
+benchmarks/.cache/
+
 # Frontend
 node_modules/
 dist/

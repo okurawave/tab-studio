@@ -25,6 +25,9 @@ dev = [
     "pytest",
     "httpx",
 ]
+benchmark = [
+    "pyguitarpro",
+]
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]
