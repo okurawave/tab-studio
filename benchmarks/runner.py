@@ -17,10 +17,14 @@ import httpx
 from benchmarks import __version__
 from benchmarks.datasets import DatasetLoader
 from benchmarks.metrics import (
+    aggregate_by_playing_condition,
     aggregate_layer_summaries,
+    aggregate_oracle_fingering,
     compute_summary_delta,
     evaluate_prediction,
 )
+from benchmarks.oracle import evaluate_oracle_fingering
+from benchmarks.resources import ResourceMonitor, aggregate_run_resources
 from benchmarks.parsers import (
     parse_gp5_bytes,
     parse_midi_bytes,
@@ -230,6 +234,60 @@ def _wait_for_job(
     raise TimeoutError(f"Analysis job {job_id} did not finish within {timeout_s:.1f}s (last={last})")
 
 
+def _ground_truth_summary(case: BenchmarkCase) -> dict[str, Any]:
+    gt = case.ground_truth
+    return {
+        "bpm": gt.bpm,
+        "duration_ms": gt.duration_ms,
+        "note_count": len(gt.notes),
+        "beat_count": len(gt.beats_ms),
+        "voicing_group_count": len(gt.voicing_groups),
+        "chords": [c.symbol for c in gt.chords],
+        "tags": gt.tags,
+    }
+
+
+def _backend_audit(job: dict[str, Any] | None) -> dict[str, Any]:
+    if not job:
+        return {
+            "requested_backends": {},
+            "active_backends": {},
+            "fallback_used": False,
+            "fallback_reasons": [],
+        }
+    return {
+        "requested_backends": dict(job.get("requestedBackends") or {}),
+        "active_backends": dict(job.get("activeBackends") or {}),
+        "fallback_used": bool(job.get("fallbackUsed")),
+        "fallback_reasons": [str(item) for item in (job.get("fallbackReasons") or [])],
+    }
+
+
+def _import_form(
+    case: BenchmarkCase,
+    *,
+    transcription_backend: str | None,
+    separation_backend: str | None,
+) -> dict[str, str]:
+    form = {
+        "title": case.case_id,
+        "instrumentKind": case.ground_truth.instrument_kind,
+    }
+    if transcription_backend:
+        form["transcriptionBackend"] = transcription_backend
+    if separation_backend:
+        form["separationBackend"] = separation_backend
+    return form
+
+
+def _empty_resources() -> dict[str, Any]:
+    return {
+        "peak_ram_mb": None,
+        "peak_vram_mb": None,
+        "peak_vram_note": None,
+    }
+
+
 def evaluate_case(
     transport: ApiTransport,
     case: BenchmarkCase,
@@ -237,45 +295,53 @@ def evaluate_case(
     generation_mode: str | None = None,
     cleanup_project: bool = True,
     job_timeout_s: float = 180.0,
+    transcription_backend: str | None = None,
+    separation_backend: str | None = None,
 ) -> dict[str, Any]:
     """Run one benchmark case end-to-end and evaluate raw, MIDI, and GP5 layers."""
     gt = case.ground_truth
+    oracle = evaluate_oracle_fingering(gt, generation_mode=generation_mode)
     if case.status != "ready" or case.audio_path is None:
         return {
             "case_id": case.case_id,
             "description": gt.description,
             "status": "skipped",
             "skip_reason": case.skip_reason or "Audio artifact not available.",
-            "ground_truth": {
-                "bpm": gt.bpm,
-                "duration_ms": gt.duration_ms,
-                "note_count": len(gt.notes),
-                "beat_count": len(gt.beats_ms),
-                "voicing_group_count": len(gt.voicing_groups),
-                "chords": [c.symbol for c in gt.chords],
-                "tags": gt.tags,
-            },
+            "ground_truth": _ground_truth_summary(case),
+            "requested_backends": {},
+            "active_backends": {},
+            "fallback_used": False,
+            "fallback_reasons": [],
+            "peak_ram_mb": None,
+            "peak_vram_mb": None,
+            "peak_vram_note": None,
+            "oracle_fingering": oracle,
             "layers": {},
         }
 
     audio_bytes = case.audio_path.read_bytes()
     project_id: str | None = None
+    resources = _empty_resources()
     try:
         started = time.perf_counter()
-        created = transport.post_file_json(
-            "/api/v1/projects/import/file",
-            filename=case.audio_path.name,
-            content=audio_bytes,
-            mime_type=case.audio_mime_type,
-            form_data={
-                "title": case.case_id,
-                "instrumentKind": gt.instrument_kind,
-            },
-        )
-        project_id = str(created["project"]["projectId"])
-        job_id = str(created["job"]["jobId"])
-        final_job = _wait_for_job(transport, project_id, job_id, timeout_s=job_timeout_s)
+        with ResourceMonitor() as monitor:
+            created = transport.post_file_json(
+                "/api/v1/projects/import/file",
+                filename=case.audio_path.name,
+                content=audio_bytes,
+                mime_type=case.audio_mime_type,
+                form_data=_import_form(
+                    case,
+                    transcription_backend=transcription_backend,
+                    separation_backend=separation_backend,
+                ),
+            )
+            project_id = str(created["project"]["projectId"])
+            job_id = str(created["job"]["jobId"])
+            final_job = _wait_for_job(transport, project_id, job_id, timeout_s=job_timeout_s)
+        resources = monitor.snapshot()
         wall_time_ms = (time.perf_counter() - started) * 1000.0
+        audit = _backend_audit(final_job)
 
         if final_job.get("status") != "Completed":
             return {
@@ -284,6 +350,14 @@ def evaluate_case(
                 "status": "failed",
                 "error": final_job.get("error") or f"Job ended with status {final_job.get('status')}",
                 "warnings": final_job.get("warnings") or [],
+                "requested_backends": audit["requested_backends"],
+                "active_backends": audit["active_backends"],
+                "fallback_used": audit["fallback_used"],
+                "fallback_reasons": audit["fallback_reasons"],
+                "peak_ram_mb": resources["peak_ram_mb"],
+                "peak_vram_mb": resources["peak_vram_mb"],
+                "peak_vram_note": resources["peak_vram_note"],
+                "oracle_fingering": oracle,
                 "layers": {},
             }
 
@@ -312,6 +386,7 @@ def evaluate_case(
             raw_track,
             processing_time_ms=wall_time_ms,
             stage_durations_ms=stage_durations_ms,
+            resources=resources,
         )
 
         # Layer 2: MIDI export
@@ -368,15 +443,15 @@ def evaluate_case(
             "audio_mime_type": case.audio_mime_type,
             "warnings": final_job.get("warnings") or [],
             "engines": stage_engines,
-            "ground_truth": {
-                "bpm": gt.bpm,
-                "duration_ms": gt.duration_ms,
-                "note_count": len(gt.notes),
-                "beat_count": len(gt.beats_ms),
-                "voicing_group_count": len(gt.voicing_groups),
-                "chords": [c.symbol for c in gt.chords],
-                "tags": gt.tags,
-            },
+            "requested_backends": audit["requested_backends"],
+            "active_backends": audit["active_backends"],
+            "fallback_used": audit["fallback_used"],
+            "fallback_reasons": audit["fallback_reasons"],
+            "peak_ram_mb": resources["peak_ram_mb"],
+            "peak_vram_mb": resources["peak_vram_mb"],
+            "peak_vram_note": resources["peak_vram_note"],
+            "oracle_fingering": oracle,
+            "ground_truth": _ground_truth_summary(case),
             "estimated_chords": [c.symbol for c in raw_track.chords],
             "layers": {
                 "raw_transcription": raw_eval,
@@ -392,6 +467,40 @@ def evaluate_case(
                 pass
 
 
+def _suite_backend_fields(
+    case_results: list[dict[str, Any]],
+    *,
+    transcription_backend: str | None,
+    separation_backend: str | None,
+) -> dict[str, Any]:
+    completed = [case for case in case_results if case.get("status") == "ok"]
+    recorded = (completed[0].get("requested_backends") or {}) if completed else {}
+    active_backends = dict((completed[0].get("active_backends") or {})) if completed else {}
+    reasons: list[str] = []
+    seen: set[str] = set()
+    fallback_used = False
+    for case in case_results:
+        if case.get("fallback_used"):
+            fallback_used = True
+        for reason in case.get("fallback_reasons") or []:
+            text = str(reason)
+            if text not in seen:
+                seen.add(text)
+                reasons.append(text)
+        case_active = case.get("active_backends") or {}
+        if case.get("status") == "ok" and case_active and case_active != active_backends:
+            active_backends = dict(case_active)
+    return {
+        "requested_backends": {
+            "transcriptionBackend": transcription_backend or recorded.get("transcriptionBackend") or "server-default",
+            "separationBackend": separation_backend or recorded.get("separationBackend") or "server-default",
+        },
+        "active_backends": active_backends,
+        "fallback_used": fallback_used,
+        "fallback_reasons": reasons,
+    }
+
+
 def run_benchmark_suite(
     loader: DatasetLoader,
     *,
@@ -402,6 +511,8 @@ def run_benchmark_suite(
     dataset_label: str = "synthetic",
     seed_offset: int = 0,
     job_timeout_s: float = 180.0,
+    transcription_backend: str | None = None,
+    separation_backend: str | None = None,
 ) -> dict[str, Any]:
     """Execute all cases from ``loader`` and return a complete structured result payload."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -419,6 +530,8 @@ def run_benchmark_suite(
                 generation_mode=generation_mode,
                 cleanup_project=cleanup_projects,
                 job_timeout_s=job_timeout_s,
+                transcription_backend=transcription_backend,
+                separation_backend=separation_backend,
             )
             for case in cases
         ]
@@ -428,9 +541,21 @@ def run_benchmark_suite(
     agg_raw = aggregate_layer_summaries(case_results, "raw_transcription")
     agg_midi = aggregate_layer_summaries(case_results, "midi_export")
     agg_gp5 = aggregate_layer_summaries(case_results, "gp5_export")
+    by_condition = {
+        "raw_transcription": aggregate_by_playing_condition(case_results, "raw_transcription"),
+        "midi_export": aggregate_by_playing_condition(case_results, "midi_export"),
+        "gp5_export": aggregate_by_playing_condition(case_results, "gp5_export"),
+    }
+    oracle = aggregate_oracle_fingering(case_results)
+    resources = aggregate_run_resources(case_results)
+    backends = _suite_backend_fields(
+        case_results,
+        transcription_backend=transcription_backend,
+        separation_backend=separation_backend,
+    )
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "benchmark_version": __version__,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "environment": {
@@ -449,7 +574,16 @@ def run_benchmark_suite(
             "generation_mode": generation_mode or "active_default",
             "seed_offset": seed_offset,
             "case_count": len(cases),
+            "transcription_backend": transcription_backend or "server-default",
+            "separation_backend": separation_backend or "server-default",
         },
+        "requested_backends": backends["requested_backends"],
+        "active_backends": backends["active_backends"],
+        "fallback_used": backends["fallback_used"],
+        "fallback_reasons": backends["fallback_reasons"],
+        "peak_ram_mb": resources["peak_ram_mb"],
+        "peak_vram_mb": resources["peak_vram_mb"],
+        "peak_vram_note": resources["peak_vram_note"],
         "aggregates": {
             "raw_transcription": agg_raw,
             "midi_export": agg_midi,
@@ -458,6 +592,8 @@ def run_benchmark_suite(
                 "midi_export": compute_summary_delta(agg_raw["summary"], agg_midi["summary"]),
                 "gp5_export": compute_summary_delta(agg_raw["summary"], agg_gp5["summary"]),
             },
+            "by_condition": by_condition,
+            "oracle_fingering": oracle,
         },
         "cases": case_results,
     }

@@ -23,6 +23,21 @@ METRIC_LABELS: dict[str, str] = {
     "beat_f1": "Beat F1",
     "voicing_accuracy": "Voicing Acc",
     "rtf": "RTF",
+    "pitch_precision": "Pitch Precision",
+    "pitch_recall": "Pitch Recall",
+    "onset_precision": "Onset Precision",
+    "onset_recall": "Onset Recall",
+    "note_precision": "Note Precision",
+    "note_recall": "Note Recall",
+    "note_offset_precision": "Note+Offset Precision",
+    "note_offset_recall": "Note+Offset Recall",
+    "tablature_precision": "Tablature Precision",
+    "tablature_recall": "Tablature Recall",
+    "low_freq_recall": "Low-freq Recall (MIDI<=51)",
+    "string_fret_accuracy": "String/Fret Acc",
+    "peak_ram_mb": "Peak RSS MB",
+    "peak_ram_increment_mb": "RSS Increment MB",
+    "peak_vram_mb": "Peak VRAM MB",
 }
 
 
@@ -52,6 +67,8 @@ def _fmt_metric(key: str, value: Any, *, signed: bool = False) -> str:
         return _fmt(value, signed=signed, digits=2)
     if key == "bpm_rel_error_pct":
         return _fmt(value, signed=True, pct=True, digits=2)
+    if key in {"peak_ram_mb", "peak_ram_increment_mb", "peak_vram_mb"}:
+        return _fmt(value, signed=signed, digits=1)
     return _fmt(value, signed=signed, digits=3)
 
 
@@ -72,6 +89,15 @@ def render_markdown_report(result: dict[str, Any]) -> str:
         f"- **Timestamp (UTC)**: `{result.get('timestamp_utc', 'unknown')}`",
         f"- **Git Commit**: `{env.get('git_commit') or 'unknown'}`",
         f"- **Dataset**: `{cfg.get('dataset', 'synthetic')}` (cases: `{cfg.get('case_count', len(cases))}`, seed_offset: `{cfg.get('seed_offset', 0)}`)",
+        f"- **Requested backends**: transcription=`{(result.get('requested_backends') or {}).get('transcriptionBackend', '—')}`, separation=`{(result.get('requested_backends') or {}).get('separationBackend', '—')}`",
+        f"- **Fallback used**: `{result.get('fallback_used')}`"
+        + (
+            f" ({'; '.join(result.get('fallback_reasons') or [])})"
+            if result.get("fallback_reasons")
+            else ""
+        ),
+        f"- **Peak RAM**: `{_fmt_ram(result.get('peak_ram_mb'))}`",
+        f"- **Peak VRAM**: `{_fmt_vram(result.get('peak_vram_mb'), result.get('peak_vram_note'))}`",
         f"- **API Mode**: `{env.get('api_mode')}` (`{env.get('api_url')}`)",
         f"- **Capabilities**: `demucs={caps.get('demucs')}`, `basicPitch={caps.get('basicPitch')}`, `librosa={caps.get('librosa')}`, `ffmpeg={caps.get('ffmpeg')}`",
         f"- **Optional Evaluators**: `pyguitarpro={env.get('pyguitarpro_available')}` (`{env.get('pyguitarpro_version') or 'not installed'}`), `ffmpeg_cli={env.get('ffmpeg_available')}`",
@@ -197,7 +223,106 @@ def render_markdown_report(result: dict[str, Any]) -> str:
             )
         lines.append("")
 
+    lines.extend(_extended_metric_section(cases, aggregates, result))
     return "\n".join(lines)
+
+
+def _fmt_ram(value: Any) -> str:
+    if not isinstance(value, dict):
+        return "N/A"
+    peak = value.get("peak_rss_mb")
+    increment = value.get("increment_mb")
+    return f"RSS peak {_fmt(peak, digits=1)} MB / increment {_fmt(increment, digits=1)} MB"
+
+
+def _fmt_vram(value: Any, note: Any) -> str:
+    if value is None:
+        detail = str(note) if note else "null"
+        return f"null ({detail})"
+    if isinstance(value, dict):
+        return f"{_fmt(value.get('peak_mb', value.get('peak_rss_mb')), digits=1)} MB"
+    return f"{_fmt(value, digits=1)} MB"
+
+
+def _pair(summary: dict[str, Any], precision_key: str, recall_key: str) -> str:
+    return f"{_fmt(summary.get(precision_key))} / {_fmt(summary.get(recall_key))}"
+
+
+def _extended_metric_section(
+    cases: list[dict[str, Any]],
+    aggregates: dict[str, Any],
+    result: dict[str, Any],
+) -> list[str]:
+    lines = [
+        "## 4. Precision / Recall, Low Frequency, Fingering, and Resources",
+        "",
+        "Precision / Recall are reported as `P / R`. Low-freq recall is the Note-criterion recall of ground-truth notes at MIDI <= 51 (< 160 Hz). String/Fret accuracy is the exact `(string, fret)` rate among notes that already match in pitch and onset. Oracle fingering passes the ground-truth note list to `viterbi-dp` so tablature error is separated from note detection.",
+        "",
+        "| Case | Pitch P/R | Onset P/R | Note P/R | Note+Off P/R | Tab P/R | Low-freq Recall | String/Fret Acc | RAM peak/Δ MB | VRAM MB | Oracle Tab F1 | Oracle Str/Fret |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for case in cases:
+        case_id = case["case_id"]
+        if case.get("status") != "ok":
+            reason = case.get("skip_reason") or case.get("error") or case.get("status")
+            lines.append(f"| `{case_id}` | *{case.get('status')}*: {reason} | | | | | | | | | | |")
+            continue
+        summary = ((case.get("layers") or {}).get("raw_transcription") or {}).get("summary") or {}
+        oracle = case.get("oracle_fingering") or {}
+        ram = case.get("peak_ram_mb") if isinstance(case.get("peak_ram_mb"), dict) else {}
+        ram_cell = f"{_fmt(ram.get('peak_rss_mb'), digits=1)} / {_fmt(ram.get('increment_mb'), digits=1)}"
+        lines.append(
+            f"| `{case_id}` | {_pair(summary, 'pitch_precision', 'pitch_recall')} "
+            f"| {_pair(summary, 'onset_precision', 'onset_recall')} "
+            f"| {_pair(summary, 'note_precision', 'note_recall')} "
+            f"| {_pair(summary, 'note_offset_precision', 'note_offset_recall')} "
+            f"| {_pair(summary, 'tablature_precision', 'tablature_recall')} "
+            f"| {_fmt(summary.get('low_freq_recall'))} | {_fmt(summary.get('string_fret_accuracy'))} "
+            f"| {ram_cell} | {_fmt_vram(case.get('peak_vram_mb'), case.get('peak_vram_note'))} "
+            f"| {_fmt(oracle.get('tablature_f1'))} | {_fmt(oracle.get('string_fret_accuracy'))} |"
+        )
+
+    raw_summary = (aggregates.get("raw_transcription") or {}).get("summary") or {}
+    oracle_summary = ((aggregates.get("oracle_fingering") or {}).get("summary")) or {}
+    run_ram = result.get("peak_ram_mb") if isinstance(result.get("peak_ram_mb"), dict) else {}
+    if raw_summary:
+        lines.append(
+            f"| **Macro Mean** | **{_pair(raw_summary, 'pitch_precision', 'pitch_recall')}** "
+            f"| **{_pair(raw_summary, 'onset_precision', 'onset_recall')}** "
+            f"| **{_pair(raw_summary, 'note_precision', 'note_recall')}** "
+            f"| **{_pair(raw_summary, 'note_offset_precision', 'note_offset_recall')}** "
+            f"| **{_pair(raw_summary, 'tablature_precision', 'tablature_recall')}** "
+            f"| **{_fmt(raw_summary.get('low_freq_recall'))}** | **{_fmt(raw_summary.get('string_fret_accuracy'))}** "
+            f"| **{_fmt(run_ram.get('peak_rss_mb'), digits=1)} / {_fmt(run_ram.get('increment_mb'), digits=1)}** "
+            f"| **{_fmt_vram(result.get('peak_vram_mb'), result.get('peak_vram_note'))}** "
+            f"| **{_fmt(oracle_summary.get('tablature_f1'))}** | **{_fmt(oracle_summary.get('string_fret_accuracy'))}** |"
+        )
+    lines.append("")
+
+    by_condition = (aggregates.get("by_condition") or {}).get("raw_transcription") or {}
+    oracle_by_condition = (aggregates.get("oracle_fingering") or {}).get("by_condition") or {}
+    if by_condition or oracle_by_condition:
+        lines.extend(
+            [
+                "## 5. Playing-condition Summary (`raw_transcription`)",
+                "",
+                "| Condition | Cases | Note F1 | Tab F1 | Low-freq Recall | String/Fret Acc | Oracle Tab F1 | Oracle Str/Fret |",
+                "|---|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        tags = list(dict.fromkeys([*by_condition.keys(), *oracle_by_condition.keys()]))
+        for tag in tags:
+            bucket = by_condition.get(tag) or {}
+            summary = bucket.get("summary") or {}
+            oracle_bucket = (oracle_by_condition.get(tag) or {}).get("summary") or {}
+            case_ids = ", ".join(f"`{item}`" for item in (bucket.get("case_ids") or [])) or "—"
+            lines.append(
+                f"| `{tag}` | {case_ids} | {_fmt(summary.get('note_f1'))} | {_fmt(summary.get('tablature_f1'))} "
+                f"| {_fmt(summary.get('low_freq_recall'))} | {_fmt(summary.get('string_fret_accuracy'))} "
+                f"| {_fmt(oracle_bucket.get('tablature_f1'))} | {_fmt(oracle_bucket.get('string_fret_accuracy'))} |"
+            )
+        lines.append("")
+    return lines
 
 
 def compare_results(

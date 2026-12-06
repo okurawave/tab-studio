@@ -76,14 +76,14 @@ STANDARD_CASE_SPECS: dict[str, CaseSpec] = {
         description="Karplus-Strong clean monophonic Em pentatonic riff (120 BPM, E2-G4)",
         bpm=120.0,
         bars=4,
-        tags=("synthetic", "karplus-strong", "clean", "monophonic"),
+        tags=("synthetic", "karplus-strong", "clean", "monophonic", "clean_mono"),
     ),
     "ks_arpeggio_chords": CaseSpec(
         case_id="ks_arpeggio_chords",
         description="Karplus-Strong arpeggio and 4-voice chords Em-C-G-D (100 BPM)",
         bpm=100.0,
         bars=4,
-        tags=("synthetic", "karplus-strong", "clean", "polyphonic", "chords"),
+        tags=("synthetic", "karplus-strong", "clean", "polyphonic", "chords", "chords_arpeggio"),
     ),
     "ks_overdrive_power": CaseSpec(
         case_id="ks_overdrive_power",
@@ -97,7 +97,7 @@ STANDARD_CASE_SPECS: dict[str, CaseSpec] = {
         description="Band mix with right-panned guitar, Karplus-Strong bass, and drums (120 BPM)",
         bpm=120.0,
         bars=4,
-        tags=("synthetic", "karplus-strong", "band-mix", "polyphonic", "chords"),
+        tags=("synthetic", "karplus-strong", "band-mix", "band_mix", "polyphonic", "chords"),
     ),
     "youtube_compressed": CaseSpec(
         case_id="youtube_compressed",

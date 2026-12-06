@@ -70,7 +70,7 @@ def configured_transcription_backend() -> str:
 
 def configured_separation_backend() -> str:
     raw = os.environ.get("TABSTUDIO_SEPARATION_BACKEND", "auto").strip().lower()
-    if raw in {"auto", "demucs", "dsp"}:
+    if raw in {"auto", "demucs", "dsp", "none"}:
         return raw
     return "auto"
 

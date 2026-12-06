@@ -52,6 +52,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fingering layer mode to evaluate for raw_transcription (default: track activeGenerationMode).",
     )
     run_cmd.add_argument(
+        "--transcription-backend",
+        choices=("auto", "basic-pitch-onnx", "dsp"),
+        default=None,
+        help="transcriptionBackend sent to the import API (default: server configuration).",
+    )
+    run_cmd.add_argument(
+        "--separation-backend",
+        choices=("auto", "demucs", "dsp", "none"),
+        default=None,
+        help="separationBackend sent to the import API. 'none' skips separation and passes the original audio as the guitar stem.",
+    )
+    run_cmd.add_argument(
         "--seed-offset",
         type=int,
         default=0,
@@ -172,6 +184,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             dataset_label=str(args.dataset),
             seed_offset=args.seed_offset,
             job_timeout_s=args.job_timeout,
+            transcription_backend=args.transcription_backend,
+            separation_backend=args.separation_backend,
         )
     finally:
         if temp_work_dir is not None:

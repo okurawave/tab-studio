@@ -17,6 +17,25 @@ OFFSET_MIN_TOLERANCE_MS = 50.0
 OFFSET_RATIO_TOLERANCE = 0.20
 BEAT_TOLERANCE_MS = 70.0
 VOICING_ONSET_TOLERANCE_MS = 50.0
+# MIDI 51 is G#2 ≈ 155.6 Hz; MIDI 52 is E3 ≈ 164.8 Hz. MIDI <= 51 is the <160 Hz band.
+LOW_FREQ_MIDI_MAX = 51
+LOW_FREQ_HZ_CEILING = 160.0
+
+PLAYING_CONDITION_TAGS: tuple[str, ...] = (
+    "clean_mono",
+    "chords_arpeggio",
+    "overdrive",
+    "band_mix",
+    "compressed",
+    "sine",
+)
+
+ORACLE_SUMMARY_KEYS: tuple[str, ...] = (
+    "tablature_f1",
+    "tablature_precision",
+    "tablature_recall",
+    "string_fret_accuracy",
+)
 
 _MATCH_REWARD = 1e7
 _INFEASIBLE_COST = 1e12
@@ -357,6 +376,154 @@ def compute_tablature_f1(
     }
 
 
+def match_note_pairs(
+    gt_notes: list[GroundTruthNote],
+    pred_notes: list[PredictedNote],
+    *,
+    tolerance_ms: float = ONSET_TOLERANCE_PRIMARY_MS,
+) -> list[tuple[int, int]]:
+    """1-to-1 pairs ``(gt_index, pred_index)`` with exact MIDI and onset within tolerance."""
+    gt_buckets: dict[int, list[int]] = {}
+    pred_buckets: dict[int, list[int]] = {}
+    for index, gt in enumerate(gt_notes):
+        gt_buckets.setdefault(gt.midi, []).append(index)
+    for index, pred in enumerate(pred_notes):
+        pred_buckets.setdefault(pred.midi, []).append(index)
+
+    pairs: list[tuple[int, int]] = []
+    for pitch, gt_indexes in gt_buckets.items():
+        pred_indexes = pred_buckets.get(pitch)
+        if not pred_indexes:
+            continue
+        edges: list[tuple[int, int, float]] = []
+        for local_gt, gt_index in enumerate(gt_indexes):
+            for local_pred, pred_index in enumerate(pred_indexes):
+                diff = abs(pred_notes[pred_index].onset_ms - gt_notes[gt_index].onset_ms)
+                if diff <= tolerance_ms + 1e-9:
+                    edges.append((local_gt, local_pred, diff))
+        for local_gt, local_pred, _weight in _optimal_bipartite_match(len(gt_indexes), len(pred_indexes), edges):
+            pairs.append((gt_indexes[local_gt], pred_indexes[local_pred]))
+    return pairs
+
+
+def compute_low_freq_recall(
+    gt_notes: list[GroundTruthNote],
+    pred_notes: list[PredictedNote],
+    *,
+    midi_max: int = LOW_FREQ_MIDI_MAX,
+    tolerance_ms: float = ONSET_TOLERANCE_PRIMARY_MS,
+) -> dict[str, Any]:
+    """Recall of ground-truth notes at MIDI <= 51 (below 160 Hz) under the Note F1 matcher."""
+    low_indexes = [index for index, note in enumerate(gt_notes) if note.midi <= midi_max]
+    note = (
+        f"MIDI <= {midi_max} is the band below {LOW_FREQ_HZ_CEILING:.0f} Hz "
+        f"(MIDI {midi_max} ≈ 155.6 Hz, MIDI {midi_max + 1} ≈ 164.8 Hz)."
+    )
+    if not low_indexes:
+        return {
+            "applicable": False,
+            "recall": None,
+            "matched": 0,
+            "gt_count": 0,
+            "midi_max": midi_max,
+            "frequency_hz_ceiling": LOW_FREQ_HZ_CEILING,
+            "tolerance_ms": tolerance_ms,
+            "reason": f"No ground-truth notes at MIDI <= {midi_max}. {note}",
+        }
+    matched_gt = {gt_index for gt_index, _pred_index in match_note_pairs(gt_notes, pred_notes, tolerance_ms=tolerance_ms)}
+    matched = sum(1 for index in low_indexes if index in matched_gt)
+    _precision, recall, _f1 = _prf(matched, len(low_indexes), len(low_indexes))
+    return {
+        "applicable": True,
+        "recall": round(recall, 6),
+        "matched": matched,
+        "gt_count": len(low_indexes),
+        "midi_max": midi_max,
+        "frequency_hz_ceiling": LOW_FREQ_HZ_CEILING,
+        "tolerance_ms": tolerance_ms,
+        "reason": note,
+    }
+
+
+def compute_string_fret_accuracy(
+    gt_notes: list[GroundTruthNote],
+    pred_notes: list[PredictedNote],
+    *,
+    has_fingering: bool = True,
+    unavailable_reason: str | None = None,
+    tolerance_ms: float = ONSET_TOLERANCE_PRIMARY_MS,
+) -> dict[str, Any]:
+    """Exact string/fret rate among notes that already match in pitch and onset."""
+    if not has_fingering:
+        return {
+            "applicable": False,
+            "accuracy": None,
+            "exact": None,
+            "matched_pitch_time": None,
+            "tolerance_ms": tolerance_ms,
+            "reason": unavailable_reason or "Layer has no string/fret fingering assignments.",
+        }
+    comparable = 0
+    exact = 0
+    for gt_index, pred_index in match_note_pairs(gt_notes, pred_notes, tolerance_ms=tolerance_ms):
+        gt = gt_notes[gt_index]
+        pred = pred_notes[pred_index]
+        if gt.string is None or gt.fret is None:
+            continue
+        comparable += 1
+        if pred.string is not None and pred.fret is not None and int(pred.string) == int(gt.string) and int(pred.fret) == int(gt.fret):
+            exact += 1
+    if comparable == 0:
+        return {
+            "applicable": True,
+            "accuracy": None,
+            "exact": 0,
+            "matched_pitch_time": 0,
+            "tolerance_ms": tolerance_ms,
+            "reason": "No pitch+onset matches with ground-truth string/fret annotations.",
+        }
+    return {
+        "applicable": True,
+        "accuracy": round(exact / float(comparable), 6),
+        "exact": exact,
+        "matched_pitch_time": comparable,
+        "tolerance_ms": tolerance_ms,
+        "reason": None,
+    }
+
+
+def _resource_summary_scalars(
+    resources: dict[str, Any] | None,
+) -> tuple[float | None, float | None, float | None]:
+    """Return ``(peak_rss_mb, increment_mb, peak_vram_mb)`` for scalar summaries."""
+    if not resources:
+        return None, None, None
+    ram = resources.get("peak_ram_mb")
+    if isinstance(ram, dict):
+        peak = ram.get("peak_rss_mb")
+        increment = ram.get("increment_mb")
+    elif isinstance(ram, (int, float)) and not isinstance(ram, bool):
+        peak = ram
+        increment = resources.get("increment_mb")
+    else:
+        peak = resources.get("peak_rss_mb")
+        increment = resources.get("increment_mb")
+    vram = resources.get("peak_vram_mb")
+    if isinstance(vram, dict):
+        vram_value = vram.get("peak_mb", vram.get("peak_rss_mb"))
+    elif isinstance(vram, (int, float)) and not isinstance(vram, bool):
+        vram_value = vram
+    else:
+        vram_value = None
+
+    def _round(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return round(float(value), 3)
+
+    return _round(peak), _round(increment), _round(vram_value)
+
+
 def compute_bpm_error(estimated_bpm: float | None, ground_truth_bpm: float) -> dict[str, Any]:
     """Metric 8: Signed, absolute, and relative (%) BPM error."""
     gt_bpm = float(ground_truth_bpm)
@@ -496,13 +663,21 @@ def evaluate_prediction(
     *,
     processing_time_ms: float,
     stage_durations_ms: dict[str, float] | None = None,
+    resources: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute all 11 benchmark metrics for a single prediction layer."""
+    """Compute transcription metrics, extended precision/recall, and optional resource peaks."""
     pitch = compute_pitch_f1(gt.notes, pred.notes, duration_ms=gt.duration_ms)
     onset = compute_onset_f1(gt.notes, pred.notes)
     note = compute_note_f1(gt.notes, pred.notes)
     note_offset = compute_note_f1_with_offset(gt.notes, pred.notes)
     tablature = compute_tablature_f1(
+        gt.notes,
+        pred.notes,
+        has_fingering=pred.has_fingering,
+        unavailable_reason=pred.fingering_unavailable_reason,
+    )
+    low_freq = compute_low_freq_recall(gt.notes, pred.notes)
+    string_fret = compute_string_fret_accuracy(
         gt.notes,
         pred.notes,
         has_fingering=pred.has_fingering,
@@ -514,6 +689,7 @@ def evaluate_prediction(
     beat = compute_beat_f1(gt.beats_ms, pred.beats_ms)
     voicing = compute_voicing_accuracy(gt, pred.notes)
     rtf = compute_rtf(processing_time_ms, gt.duration_ms, stage_durations_ms=stage_durations_ms)
+    ram_peak, ram_increment, vram_peak = _resource_summary_scalars(resources)
 
     return {
         "status": "ok",
@@ -538,6 +714,21 @@ def evaluate_prediction(
             "beat_f1": beat["f1"],
             "voicing_accuracy": voicing["accuracy"],
             "rtf": rtf["rtf"],
+            "pitch_precision": pitch["precision"],
+            "pitch_recall": pitch["recall"],
+            "onset_precision": onset["precision"],
+            "onset_recall": onset["recall"],
+            "note_precision": note["precision"],
+            "note_recall": note["recall"],
+            "note_offset_precision": note_offset["precision"],
+            "note_offset_recall": note_offset["recall"],
+            "tablature_precision": tablature["precision"],
+            "tablature_recall": tablature["recall"],
+            "low_freq_recall": low_freq["recall"],
+            "string_fret_accuracy": string_fret["accuracy"],
+            "peak_ram_mb": ram_peak,
+            "peak_ram_increment_mb": ram_increment,
+            "peak_vram_mb": vram_peak,
         },
         # Detailed breakdowns per metric.
         "metrics": {
@@ -546,12 +737,15 @@ def evaluate_prediction(
             "note_f1": note,
             "note_f1_with_offset": note_offset,
             "tablature_f1": tablature,
+            "low_freq_recall": low_freq,
+            "string_fret_accuracy": string_fret,
             "false_positives": false_positives,
             "false_negatives": false_negatives,
             "bpm_error": bpm_err,
             "beat_f1": beat,
             "voicing_accuracy": voicing,
             "rtf": rtf,
+            "resources": resources,
         },
     }
 
@@ -571,6 +765,21 @@ SUMMARY_METRIC_KEYS: tuple[str, ...] = (
     "beat_f1",
     "voicing_accuracy",
     "rtf",
+    "pitch_precision",
+    "pitch_recall",
+    "onset_precision",
+    "onset_recall",
+    "note_precision",
+    "note_recall",
+    "note_offset_precision",
+    "note_offset_recall",
+    "tablature_precision",
+    "tablature_recall",
+    "low_freq_recall",
+    "string_fret_accuracy",
+    "peak_ram_mb",
+    "peak_ram_increment_mb",
+    "peak_vram_mb",
 )
 
 # Metrics where lower values are better (used for delta interpretation).
@@ -580,6 +789,9 @@ LOWER_IS_BETTER_METRICS: frozenset[str] = frozenset(
         "false_negatives",
         "bpm_abs_error",
         "rtf",
+        "peak_ram_mb",
+        "peak_ram_increment_mb",
+        "peak_vram_mb",
     }
 )
 
@@ -629,4 +841,80 @@ def aggregate_layer_summaries(case_results: list[dict[str, Any]], layer_name: st
         "layer": layer_name,
         "evaluated_cases": evaluated_cases,
         "summary": means,
+    }
+
+
+def aggregate_by_playing_condition(
+    case_results: list[dict[str, Any]],
+    layer_name: str,
+    *,
+    tags: tuple[str, ...] = PLAYING_CONDITION_TAGS,
+) -> dict[str, Any]:
+    """Macro-average one layer within each playing-condition tag (``clean_mono``, ...)."""
+    grouped: dict[str, Any] = {}
+    for tag in tags:
+        matched = [
+            case
+            for case in case_results
+            if tag in list((case.get("ground_truth") or {}).get("tags") or [])
+        ]
+        if not matched:
+            continue
+        summary = aggregate_layer_summaries(matched, layer_name)
+        summary["tag"] = tag
+        summary["case_ids"] = [
+            str(case.get("case_id"))
+            for case in matched
+            if case.get("status") == "ok"
+            and ((case.get("layers") or {}).get(layer_name) or {}).get("status") == "ok"
+        ]
+        grouped[tag] = summary
+    return grouped
+
+
+def _mean_oracle_fields(case_results: list[dict[str, Any]]) -> dict[str, Any]:
+    buckets: dict[str, list[float]] = {key: [] for key in ORACLE_SUMMARY_KEYS}
+    case_ids: list[str] = []
+    for case in case_results:
+        oracle = case.get("oracle_fingering") or {}
+        if oracle.get("status") != "ok":
+            continue
+        case_ids.append(str(case.get("case_id")))
+        for key in ORACLE_SUMMARY_KEYS:
+            value = oracle.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            buckets[key].append(float(value))
+    means = {
+        key: round(float(np.mean(values)), 6) if values else None
+        for key, values in buckets.items()
+    }
+    return {"evaluated_cases": len(case_ids), "case_ids": case_ids, "summary": means}
+
+
+def aggregate_oracle_fingering(
+    case_results: list[dict[str, Any]],
+    *,
+    tags: tuple[str, ...] = PLAYING_CONDITION_TAGS,
+) -> dict[str, Any]:
+    """Macro-average oracle fingering scores, including a per-condition breakdown."""
+    overall = _mean_oracle_fields(case_results)
+    by_condition: dict[str, Any] = {}
+    for tag in tags:
+        matched = [
+            case
+            for case in case_results
+            if tag in list((case.get("ground_truth") or {}).get("tags") or [])
+        ]
+        if not matched:
+            continue
+        bucket = _mean_oracle_fields(matched)
+        bucket["tag"] = tag
+        by_condition[tag] = bucket
+    return {
+        "engine": "viterbi-dp",
+        "evaluated_cases": overall["evaluated_cases"],
+        "case_ids": overall["case_ids"],
+        "summary": overall["summary"],
+        "by_condition": by_condition,
     }

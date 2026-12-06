@@ -145,5 +145,31 @@ describe('studio surfaces', () => {
       transcriptionBackend: 'dsp',
       separationBackend: 'dsp',
     });
+    fireEvent.change(screen.getByLabelText('音源分離'), { target: { value: 'none' } });
+    fireEvent.click(screen.getByRole('button', { name: 'デモ曲で試す' }));
+    expect(loadDemoSpy).toHaveBeenLastCalledWith('Guitar', {
+      transcriptionBackend: 'dsp',
+      separationBackend: 'none',
+    });
+    expect(screen.getByRole('option', { name: '分離なし (原音をギター)' })).toBeInTheDocument();
+  });
+
+  it('does not mark an explicit none-bypass separation as a DSP fallback', () => {
+    const project = buildDemoProject();
+    project.analysisMetadata = {
+      requestedBackends: { separationBackend: 'none', transcriptionBackend: 'basic-pitch-onnx' },
+      activeBackends: {
+        StemSeparation: 'none-bypass',
+        NoteTranscription: 'basic-pitch-onnx',
+        RhythmAndStructure: 'librosa-beat-chroma',
+      },
+      fallbackUsed: false,
+      fallbackReasons: [],
+      warnings: [],
+    };
+    useStudioStore.getState().hydrate(project);
+    render(<AnalysisProgressBanner />);
+    expect(screen.queryByTestId('fallback-warning-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('fallback-badge')).not.toBeInTheDocument();
   });
 });

@@ -23,7 +23,7 @@ const CAPABILITY_KEYS = [
 ] as const;
 
 const TRANSCRIPTION_BACKENDS: readonly TranscriptionBackend[] = ['auto', 'basic-pitch-onnx', 'dsp'];
-const SEPARATION_BACKENDS: readonly SeparationBackend[] = ['auto', 'demucs', 'dsp'];
+const SEPARATION_BACKENDS: readonly SeparationBackend[] = ['auto', 'demucs', 'dsp', 'none'];
 
 function parseTranscriptionBackend(value: string): TranscriptionBackend {
   if (value === 'basic-pitch-onnx' || value === 'dsp') {
@@ -33,7 +33,7 @@ function parseTranscriptionBackend(value: string): TranscriptionBackend {
 }
 
 function parseSeparationBackend(value: string): SeparationBackend {
-  if (value === 'demucs' || value === 'dsp') {
+  if (value === 'demucs' || value === 'dsp' || value === 'none') {
     return value;
   }
   return 'auto';

@@ -39,7 +39,7 @@ pip install -e ".[ml,dev]"
 - `TABSTUDIO_BASIC_PITCH_MODEL_URL`: 自動取得先 URL（既定: Spotify Basic Pitch ICASSP 2022 `nmp.onnx`）
 - `TABSTUDIO_BASIC_PITCH_AUTO_DOWNLOAD`: `1`（既定）でキャッシュ未存在時に自動取得、`0` で無効化
 - `TABSTUDIO_TRANSCRIPTION_BACKEND`: `auto`（既定） / `basic-pitch-onnx` / `dsp`
-- `TABSTUDIO_SEPARATION_BACKEND`: `auto`（既定） / `demucs` / `dsp`
+- `TABSTUDIO_SEPARATION_BACKEND`: `auto`（既定） / `demucs` / `dsp` / `none`（分離せず原音をギターステムとして渡す。`none-bypass`。フォールバックではない）
 - `TABSTUDIO_ML_DEVICE`: `auto`（既定） / `cuda` / `mps` / `cpu`
 
 `ffmpeg` は動画音声の抽出と MP3 エンコードに使います。未導入でも WAV / FLAC / OGG（`soundfile` 経由）の取り込み、解析、書き出しは動作し、MP3 要求時は `X-Export-Fallback: wav` と `X-Export-Format: wav` を付けて WAV を返します。エンコードできた場合は `X-Export-Format: mp3` だけを返します。
@@ -64,7 +64,7 @@ pytest
 
 - `GET /health`（`?refresh=true` でプローブ再実行可。`capabilities` に加え `mlRuntime` でモデル準備・読み込み・軽量推論プローブ結果・`device`・失敗理由を返却）
 - `GET /projects` / `POST /projects/import/file` / `POST /projects/import/youtube` / `POST /projects/demo`
-  - 取り込み・デモ作成時に `transcriptionBackend`（`auto` | `basic-pitch-onnx` | `dsp`）と `separationBackend`（`auto` | `demucs` | `dsp`）を指定可能
+  - 取り込み・デモ作成時に `transcriptionBackend`（`auto` | `basic-pitch-onnx` | `dsp`）と `separationBackend`（`auto` | `demucs` | `dsp` | `none`）を指定可能
 - `GET|PUT|DELETE /projects/{projectId}`
 - `GET /projects/{projectId}/jobs/{jobId}`
 - `GET /projects/{projectId}/jobs/{jobId}/events`（SSE `event: progress`）

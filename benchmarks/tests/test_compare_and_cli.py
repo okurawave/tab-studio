@@ -10,6 +10,64 @@ from benchmarks.cli import main as cli_main
 from benchmarks.report import compare_results, render_comparison_markdown, render_markdown_report
 
 
+def test_cli_run_records_backend_selection_and_extended_metrics(tmp_path) -> None:
+    out_dir = tmp_path / "backend_run"
+    rc = cli_main(
+        [
+            "run",
+            "--cases",
+            "sine_basic",
+            "--transcription-backend",
+            "dsp",
+            "--separation-backend",
+            "none",
+            "--output-dir",
+            str(out_dir),
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    assert payload["requested_backends"] == {
+        "transcriptionBackend": "dsp",
+        "separationBackend": "none",
+    }
+    assert payload["fallback_used"] is False
+    assert payload["fallback_reasons"] == []
+    assert payload["active_backends"]["StemSeparation"] == "none-bypass"
+    assert payload["active_backends"]["NoteTranscription"] == "dsp-stft-peaks"
+    assert payload["peak_vram_mb"] is None
+    assert "CPU" in (payload["peak_vram_note"] or "")
+    assert payload["peak_ram_mb"]["peak_rss_mb"] > 0
+    case = payload["cases"][0]
+    assert case["fallback_used"] is False
+    assert case["active_backends"]["StemSeparation"] == "none-bypass"
+    summary = case["layers"]["raw_transcription"]["summary"]
+    for key in (
+        "pitch_precision",
+        "pitch_recall",
+        "onset_precision",
+        "onset_recall",
+        "note_precision",
+        "note_recall",
+        "note_offset_precision",
+        "note_offset_recall",
+        "tablature_precision",
+        "tablature_recall",
+        "string_fret_accuracy",
+        "peak_ram_mb",
+    ):
+        assert key in summary
+    assert summary["peak_vram_mb"] is None
+    assert case["oracle_fingering"]["status"] == "ok"
+    assert case["oracle_fingering"]["engine"] == "viterbi-dp"
+    assert "sine" in payload["aggregates"]["by_condition"]["raw_transcription"]
+    report = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "none-bypass" in report
+    assert "Oracle Tab F1" in report
+    assert "Low-freq Recall" in report
+
+
 def test_cli_list_cases(capsys) -> None:
     rc = cli_main(["list-cases"])
     assert rc == 0

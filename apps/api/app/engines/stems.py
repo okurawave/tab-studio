@@ -62,6 +62,14 @@ def separate_with_metadata(
 ) -> SeparationOutcome:
     """Separate audio into stems while explicitly tracking fallback usage and reason."""
     stereo = ensure_stereo(audio)
+    if backend == SeparationBackend.NONE:
+        return SeparationOutcome(
+            stems=separate_none(stereo),
+            engine_name="none-bypass",
+            warnings=[],
+            fallback_used=False,
+            fallback_reason=None,
+        )
     if backend == SeparationBackend.DSP:
         return SeparationOutcome(
             stems=separate_dsp(stereo, sample_rate),
@@ -70,6 +78,8 @@ def separate_with_metadata(
             fallback_used=False,
             fallback_reason=None,
         )
+    if backend != SeparationBackend.AUTO and backend != SeparationBackend.DEMUCS:
+        raise AssertionError(f"Unhandled SeparationBackend: {backend!r}")
 
     demucs_stems, failure_reason = _separate_demucs(stereo, sample_rate)
     if demucs_stems is not None:
@@ -103,6 +113,24 @@ def separate(
     """Return stem waveforms, the engine name, and any non-fatal warnings."""
     outcome = separate_with_metadata(audio, sample_rate, backend=backend)
     return outcome.stems, outcome.engine_name, outcome.warnings
+
+
+def separate_none(audio: np.ndarray) -> dict[StemRole, np.ndarray]:
+    """Skip source separation and pass the original mix through as the guitar stem.
+
+    Non-guitar roles are silent: nothing was separated out of the mix. This is an
+    explicit bypass (``none-bypass``), not a DSP fallback.
+    """
+    stereo = np.array(ensure_stereo(audio), dtype=np.float32, copy=True)
+    silence = np.zeros_like(stereo)
+    return {
+        StemRole.FULL_MIX: stereo,
+        StemRole.GUITAR: stereo.copy(),
+        StemRole.BASS: silence.copy(),
+        StemRole.DRUMS: silence.copy(),
+        StemRole.VOCALS: silence.copy(),
+        StemRole.BACKING_NO_GUITAR: silence.copy(),
+    }
 
 
 def separate_dsp(audio: np.ndarray, sample_rate: int) -> dict[StemRole, np.ndarray]:

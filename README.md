@@ -43,7 +43,7 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 バックエンド切替・環境変数:
 
 - `TABSTUDIO_TRANSCRIPTION_BACKEND`: `auto`（既定） / `basic-pitch-onnx` / `dsp`
-- `TABSTUDIO_SEPARATION_BACKEND`: `auto`（既定） / `demucs` / `dsp`
+- `TABSTUDIO_SEPARATION_BACKEND`: `auto`（既定） / `demucs` / `dsp` / `none`（分離せず原音をギターステムとして渡す。`activeBackends.StemSeparation` は `none-bypass`。フォールバックではない）
 - `TABSTUDIO_ML_DEVICE`: `auto`（既定: `cuda` → `mps` → `cpu`） / `cuda` / `mps` / `cpu`
 - `TABSTUDIO_MODEL_CACHE_DIR` / `TABSTUDIO_BASIC_PITCH_MODEL_PATH` / `TABSTUDIO_BASIC_PITCH_AUTO_DOWNLOAD`
 
@@ -74,3 +74,5 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+採譜ベンチマーク（`benchmarks/`）は `python -m benchmarks run --transcription-backend dsp --separation-backend none` のようにバックエンドを指定して実行できます。指標と手順は [benchmarks/README.md](benchmarks/README.md) を参照してください。

@@ -81,7 +81,7 @@ export type ExportAudioFormat = 'wav' | 'mp3';
 
 export type TranscriptionBackend = 'auto' | 'basic-pitch-onnx' | 'dsp';
 
-export type SeparationBackend = 'auto' | 'demucs' | 'dsp';
+export type SeparationBackend = 'auto' | 'demucs' | 'dsp' | 'none';
 
 export interface AnalysisMetadata {
   requestedBackends: Record<string, string>;

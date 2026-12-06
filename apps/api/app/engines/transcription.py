@@ -204,6 +204,8 @@ def _events_for_role(
         return [], "dsp-stft-peaks", None
     audio, sample_rate = loaded
     mono = ensure_stereo(audio).mean(axis=1)
+    if mono.size == 0 or float(np.max(np.abs(mono))) < 1e-4:
+        return [], "silence", None
 
     fallback_reason: str | None = None
     if backend in {TranscriptionBackend.AUTO, TranscriptionBackend.BASIC_PITCH_ONNX}:

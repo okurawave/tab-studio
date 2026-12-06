@@ -41,9 +41,18 @@ python -m benchmarks run --cases sine_basic,ks_clean_mono --keep-audio
 # Evaluate a specific fingering generation mode
 python -m benchmarks run --generation-mode OriginalReproduction
 
+# Choose the transcription and separation backends (sent to POST /projects/import/file)
+python -m benchmarks run --transcription-backend basic-pitch-onnx --separation-backend dsp
+python -m benchmarks run --transcription-backend basic-pitch-onnx --separation-backend none
+python -m benchmarks run --transcription-backend dsp --separation-backend dsp
+
 # Choose AAC instead of Opus for youtube_compressed
 python -m benchmarks run --youtube-codec aac --youtube-bitrate 96k
 ```
+
+`--transcription-backend` is `auto`, `basic-pitch-onnx`, or `dsp`. `--separation-backend` is `auto`, `demucs`, `dsp`, or `none`. `none` skips source separation and passes the original mix through as the guitar stem (`activeBackends.StemSeparation = none-bypass`). That choice is not a fallback. Omit either flag to leave the server's configured default in place.
+
+Each result JSON records `requested_backends`, `active_backends`, `fallback_used`, and `fallback_reasons` at the run level and on every completed case.
 
 Outputs are written to `benchmarks/output/results.json` and `benchmarks/output/report.md` (both excluded via `.gitignore`).
 
@@ -101,6 +110,16 @@ All note-level and beat-level pairings use **optimal 1-to-1 bipartite matching**
 9. **`beat_f1` (Beat F1)**: 1-to-1 beat timestamp matching within **±70 ms** (`mir_eval.beat.f_measure` standard).
 10. **`voicing_accuracy` (Voicing Accuracy)**: Evaluated across ground-truth chord voicing groups (simultaneous attacks of ≥2 notes). For each group $g$, predicted pitches within `[window_start - 50ms, window_end + 50ms]` form $\hat{V}_g$, and primary `voicing_accuracy` is the mean Jaccard agreement $\frac{|V_g \cap \hat{V}_g|}{|V_g \cup \hat{V}_g|}$ (also records `exact_match_rate`, `chord_tone_recall`, and `pitch_class_jaccard`). Marked `applicable: false` (`null`) on monophonic cases.
 11. **`rtf` (Real-Time Factor)**: `processing_time_ms / audio_duration_ms` (wall-clock pipeline time for `raw_transcription`; export latency for `midi_export` / `gp5_export`, plus `total_rtf`).
+
+Extended fields (also in each layer `summary`, the Markdown report, and `aggregates.by_condition`):
+
+- **Precision / Recall** for Pitch, Onset (±50 ms), Note, Note+Offset, and Tablature: `pitch_precision` / `pitch_recall`, `onset_precision` / `onset_recall`, `note_precision` / `note_recall`, `note_offset_precision` / `note_offset_recall`, `tablature_precision` / `tablature_recall`.
+- **`low_freq_recall`**: Note-criterion recall of ground-truth notes at MIDI <= 51, the band below 160 Hz (MIDI 51 ≈ 155.6 Hz, MIDI 52 ≈ 164.8 Hz). `null` when the case has no such notes.
+- **`string_fret_accuracy`**: exact `(string, fret)` rate among notes that already match in MIDI pitch and onset (±50 ms).
+- **`peak_ram_mb`**: process RSS. The case/run object is `{peak_rss_mb, increment_mb, ...}` (peak during the case, and peak minus RSS at case start). Layer summaries store the peak RSS as a scalar `peak_ram_mb` and the delta as `peak_ram_increment_mb`.
+- **`peak_vram_mb`**: CUDA allocated-memory peak in MB when a CUDA device is in use. On a CPU environment this is JSON `null`, and `peak_vram_note` states that CUDA is not available.
+- **Playing-condition tags**: `clean_mono`, `chords_arpeggio`, `overdrive`, `band_mix`, `compressed`, `sine`. Macro means are under `aggregates.by_condition`.
+- **`oracle_fingering`**: the ground-truth note list is passed straight to `viterbi-dp`. Its `tablature_f1` and `string_fret_accuracy` measure fingering error without note-detection error. Aggregated under `aggregates.oracle_fingering`.
 
 ---
 

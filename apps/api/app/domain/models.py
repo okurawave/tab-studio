@@ -148,6 +148,7 @@ class SeparationBackend(str, Enum):
     AUTO = "auto"
     DEMUCS = "demucs"
     DSP = "dsp"
+    NONE = "none"
 
 
 class AnalysisOptions(CamelModel):

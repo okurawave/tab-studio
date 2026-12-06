@@ -275,7 +275,7 @@ def _resolve_analysis_options(
         except ValueError as exc:
             raise HTTPException(
                 status_code=422,
-                detail="separationBackend must be one of: auto, demucs, dsp.",
+                detail="separationBackend must be one of: auto, demucs, dsp, none.",
             ) from exc
 
     return AnalysisOptions(

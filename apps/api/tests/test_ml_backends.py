@@ -3,7 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from app.domain.models import SeparationBackend, TranscriptionBackend
+from app.config import configured_separation_backend
+from app.domain.models import SeparationBackend, StemRole, TranscriptionBackend
 from app.engines import basic_pitch_onnx
 from app.engines.basic_pitch_onnx import (
     BasicPitchOnnxError,
@@ -17,6 +18,8 @@ from app.engines.media import synthesize_demo, write_wav
 from app.engines.ml_health import detect_torch_device, reset_ml_health_caches
 from app.engines.rhythm import analyze_rhythm
 from app.engines.stems import separate_with_metadata
+from app.routers.projects import _resolve_analysis_options
+from app.routers.schemas import DemoCreate, YouTubeImport
 from tests.conftest import wait_for_job
 
 
@@ -229,6 +232,85 @@ def test_import_file_validates_and_honors_backend_form_fields(client, tmp_path) 
     assert job["status"] == "Completed"
     assert job["activeBackends"]["NoteTranscription"] == "dsp-stft-peaks"
     assert job["fallbackUsed"] is False
+
+
+def test_separation_none_passes_original_audio_and_is_not_a_fallback(monkeypatch) -> None:
+    audio = np.linspace(-0.2, 0.2, 800, dtype=np.float32)
+    stereo = np.stack([audio, audio * 0.5], axis=1)
+    outcome = separate_with_metadata(stereo, 44100, backend=SeparationBackend.NONE)
+    assert outcome.engine_name == "none-bypass"
+    assert outcome.fallback_used is False
+    assert outcome.fallback_reason is None
+    assert outcome.warnings == []
+    np.testing.assert_allclose(outcome.stems[StemRole.GUITAR], stereo)
+    np.testing.assert_allclose(outcome.stems[StemRole.FULL_MIX], stereo)
+    assert float(np.max(np.abs(outcome.stems[StemRole.BASS]))) == 0.0
+    assert float(np.max(np.abs(outcome.stems[StemRole.DRUMS]))) == 0.0
+    assert float(np.max(np.abs(outcome.stems[StemRole.VOCALS]))) == 0.0
+    assert float(np.max(np.abs(outcome.stems[StemRole.BACKING_NO_GUITAR]))) == 0.0
+
+    resolved = _resolve_analysis_options("basic-pitch-onnx", "none")
+    assert resolved.transcription_backend == TranscriptionBackend.BASIC_PITCH_ONNX
+    assert resolved.separation_backend == SeparationBackend.NONE
+    demo = DemoCreate.model_validate({"separationBackend": "none", "transcriptionBackend": "dsp"})
+    youtube = YouTubeImport.model_validate(
+        {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "separationBackend": "none"}
+    )
+    assert demo.separation_backend == SeparationBackend.NONE
+    assert youtube.separation_backend == SeparationBackend.NONE
+
+    monkeypatch.setenv("TABSTUDIO_SEPARATION_BACKEND", "none")
+    assert configured_separation_backend() == "none"
+    monkeypatch.setenv("TABSTUDIO_SEPARATION_BACKEND", "not-a-backend")
+    assert configured_separation_backend() == "auto"
+
+
+def test_demo_and_file_import_record_none_bypass_without_fallback(client, tmp_path) -> None:
+    created = client.post(
+        "/api/v1/projects/demo",
+        json={
+            "title": "Solo Bypass",
+            "instrumentKind": "Guitar",
+            "transcriptionBackend": "dsp",
+            "separationBackend": "none",
+        },
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["project"]["projectId"]
+    job = wait_for_job(client, project_id, created.json()["job"]["jobId"], timeout=45)
+    assert job["status"] == "Completed"
+    assert job["requestedBackends"] == {
+        "separationBackend": "none",
+        "transcriptionBackend": "dsp",
+    }
+    assert job["activeBackends"]["StemSeparation"] == "none-bypass"
+    assert job["activeBackends"]["NoteTranscription"] == "dsp-stft-peaks"
+    assert job["fallbackUsed"] is False
+    assert job["fallbackReasons"] == []
+    assert job["stageResults"]["StemSeparation"]["fallbackUsed"] is False
+    assert job["stageResults"]["StemSeparation"]["engineName"] == "none-bypass"
+    project = client.get(f"/api/v1/projects/{project_id}").json()
+    assert project["analysisMetadata"]["activeBackends"]["StemSeparation"] == "none-bypass"
+    assert project["analysisMetadata"]["fallbackUsed"] is False
+
+    source = tmp_path / "tone.wav"
+    _tone_wav(source)
+    with source.open("rb") as handle:
+        uploaded = client.post(
+            "/api/v1/projects/import/file",
+            files={"file": ("tone.wav", handle, "audio/wav")},
+            data={"transcriptionBackend": "dsp", "separationBackend": "none"},
+        )
+    assert uploaded.status_code == 201, uploaded.text
+    uploaded_job = wait_for_job(
+        client,
+        uploaded.json()["project"]["projectId"],
+        uploaded.json()["job"]["jobId"],
+    )
+    assert uploaded_job["status"] == "Completed"
+    assert uploaded_job["activeBackends"]["StemSeparation"] == "none-bypass"
+    assert uploaded_job["fallbackUsed"] is False
+    assert uploaded_job["fallbackReasons"] == []
 
 
 def test_separation_backend_switching_and_torch_device_detection(monkeypatch) -> None:

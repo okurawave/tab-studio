@@ -334,6 +334,8 @@ export function separationBackendLabel(backend: SeparationBackend): string {
       return 'Demucs (ML)';
     case 'dsp':
       return 'DSP (Mid/Side HPSS)';
+    case 'none':
+      return '分離なし (原音をギター)';
     default: {
       const _exhaustive: never = backend;
       return _exhaustive;
