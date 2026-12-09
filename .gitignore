@@ -1,0 +1,36 @@
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+coverage/
+
+# Local runtime data & generated artifacts
+data/
+.tools/
+
+# Model caches & large custom weights
+models/cache/
+models/custom/**/*.pt
+models/custom/**/*.onnx
+models/custom/**/*.safetensors
+models/custom/**/*.ckpt
+models/custom/**/*.bin
+
+# Environment & OS files
+.env
+.env.local
+.env.*.local
+*.log
+.DS_Store
+Thumbs.db
