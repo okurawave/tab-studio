@@ -2,7 +2,7 @@ import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from
 import * as alphaTab from '@coderline/alphatab';
 import { Repeat, Sparkles } from 'lucide-react';
 import { syncPlayer, type SyncPlayerState } from '../audio/SyncPlayerEngine';
-import { guitarScoreToAlphaTex } from '../score/alphaTabAdapter';
+import { guitarScoreToAlphaTex, multiTrackScoresToAlphaTex } from '../score/alphaTabAdapter';
 import { findPlaybackLocation, tickToMs } from '../score/beatMap';
 import { useStudioStore } from '../store/useStudioStore';
 import type { GuitarScore } from '../types/api';
@@ -29,6 +29,7 @@ export const ScoreCanvas: React.FC<ScoreCanvasProps> = ({ playerState, canvasRef
   const layoutMode = useStudioStore((s) => s.layoutMode);
   const sheetTheme = useStudioStore((s) => s.sheetTheme);
   const showChords = useStudioStore((s) => s.showChords);
+  const showDualTracks = useStudioStore((s) => s.showDualTracks);
   const selectedNote = useStudioStore((s) => s.selectedNote);
   const selectNote = useStudioStore((s) => s.selectNote);
   const loopStartMeasure = useStudioStore((s) => s.loopStartMeasure);
@@ -48,14 +49,26 @@ export const ScoreCanvas: React.FC<ScoreCanvasProps> = ({ playerState, canvasRef
   const score = activeProject?.score ?? null;
   scoreRef.current = score;
 
+  const dualTracks = useMemo(() => {
+    if (!showDualTracks || !activeProject?.tracks) return null;
+    const leadTrack = activeProject.tracks.find((t) => t.role === 'lead');
+    const rhythmTrack = activeProject.tracks.find((t) => t.role === 'rhythm');
+    if (!leadTrack || !rhythmTrack) return null;
+    return [leadTrack, rhythmTrack];
+  }, [showDualTracks, activeProject]);
+
   const alphaTex = useMemo(() => {
     if (!score || !activeProject) return '';
-    return guitarScoreToAlphaTex(score, {
+    const opts = {
       title: activeProject.title,
       artist: activeProject.artist,
       showChords,
-    });
-  }, [score, activeProject, showChords]);
+    };
+    if (dualTracks) {
+      return multiTrackScoresToAlphaTex(dualTracks, opts);
+    }
+    return guitarScoreToAlphaTex(score, opts);
+  }, [score, activeProject, showChords, dualTracks]);
 
   useImperativeHandle(
     canvasRef,

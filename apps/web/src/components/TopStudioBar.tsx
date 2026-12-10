@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Columns2,
   Guitar,
+  Layers,
   LayoutGrid,
   Moon,
   Redo2,
@@ -14,7 +15,7 @@ import {
   Video,
 } from 'lucide-react';
 import { useStudioStore } from '../store/useStudioStore';
-import { PRESET_TUNINGS, type FingeringMode } from '../types/api';
+import { PRESET_TUNINGS, type FingeringMode, type TrackRole } from '../types/api';
 import { ExportMenu } from './ExportMenu';
 
 interface TopStudioBarProps {
@@ -26,6 +27,12 @@ const FINGERING_MODES: Array<{ value: FingeringMode; label: string }> = [
   { value: 'ergonomic', label: '弾きやすさ優先' },
   { value: 'easy', label: '簡単アレンジ' },
 ];
+
+const TRACK_ROLE_LABELS: Record<TrackRole, string> = {
+  main: 'Main統合',
+  lead: 'Lead',
+  rhythm: 'Rhythm',
+};
 
 export const TopStudioBar: React.FC<TopStudioBarProps> = ({ onPrintPdf }) => {
   const activeProject = useStudioStore((s) => s.activeProject);
@@ -40,6 +47,9 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({ onPrintPdf }) => {
   const setShowChords = useStudioStore((s) => s.setShowChords);
   const showVideoPiP = useStudioStore((s) => s.showVideoPiP);
   const setShowVideoPiP = useStudioStore((s) => s.setShowVideoPiP);
+  const showDualTracks = useStudioStore((s) => s.showDualTracks);
+  const setShowDualTracks = useStudioStore((s) => s.setShowDualTracks);
+  const selectTrack = useStudioStore((s) => s.selectTrack);
   const setInstrumentSetup = useStudioStore((s) => s.setInstrumentSetup);
   const regridRhythm = useStudioStore((s) => s.regridRhythm);
   const undo = useStudioStore((s) => s.undo);
@@ -71,6 +81,11 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({ onPrintPdf }) => {
 
   const { score, capo_candidates } = activeProject;
   const { setup } = score;
+  const tracks = activeProject.tracks ?? [];
+  const hasMultiTracks = tracks.length > 1;
+  const activeTrackId = activeProject.active_track_id ?? tracks[0]?.track_id ?? null;
+  const hasLeadAndRhythm =
+    tracks.some((t) => t.role === 'lead') && tracks.some((t) => t.role === 'rhythm');
 
   const handleSelectCandidate = (
     tuning_name: string,
@@ -134,6 +149,56 @@ export const TopStudioBar: React.FC<TopStudioBarProps> = ({ onPrintPdf }) => {
 
         {/* Center/Right Controls */}
         <div className="flex items-center gap-2 flex-wrap justify-end">
+          {/* Multi-Track Selector & Dual-Staff Toggle */}
+          {hasMultiTracks && (
+            <div
+              className="flex items-center gap-0.5 rounded-lg bg-[#131922] border border-slate-800 p-0.5"
+              role="group"
+              aria-label="パート切替"
+            >
+              {tracks.map((track) => {
+                const isSelected = !showDualTracks && activeTrackId === track.track_id;
+                return (
+                  <button
+                    key={track.track_id}
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      if (showDualTracks) {
+                        setShowDualTracks(false);
+                      }
+                      void selectTrack(track.track_id);
+                    }}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                      isSelected
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {TRACK_ROLE_LABELS[track.role] ?? track.name}
+                  </button>
+                );
+              })}
+
+              {hasLeadAndRhythm && (
+                <button
+                  type="button"
+                  aria-pressed={showDualTracks}
+                  onClick={() => setShowDualTracks(!showDualTracks)}
+                  title="Lead + Rhythm 2段同時表示"
+                  className={`ml-0.5 px-2 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 border transition cursor-pointer ${
+                    showDualTracks
+                      ? 'bg-sky-500/20 border-sky-500/50 text-sky-300'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Layers className="w-3 h-3" />
+                  <span>2段表示</span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Capo & Tuning Popover */}
           <div ref={capoMenuRef} className="relative">
             <button

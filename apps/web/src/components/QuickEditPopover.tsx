@@ -21,7 +21,22 @@ const ARTICULATION_BUTTONS: Array<{
   { kind: 'slide', label: 'Slide', short: 'スライド' },
   { kind: 'dead_note', label: 'Dead x', short: 'ブラッシング/ミュート' },
   { kind: 'harmonic', label: 'Harm', short: 'ハーモニクス' },
-  { kind: 'bend', label: 'Bend', short: 'チョーキング' },
+  { kind: 'palm_mute', label: 'P.M.', short: 'ブリッジミュート' },
+  { kind: 'vibrato', label: 'Vibrato', short: 'ビブラート' },
+  { kind: 'tap', label: 'Tap', short: 'タッピング' },
+];
+
+const BEND_PRESETS: Array<{
+  id: 'none' | 'half' | 'full' | 'half_rel' | 'full_rel';
+  label: string;
+  bend_semitones: number | null;
+  bend_release: boolean;
+}> = [
+  { id: 'none', label: 'なし', bend_semitones: null, bend_release: false },
+  { id: 'half', label: '1/2', bend_semitones: 0.5, bend_release: false },
+  { id: 'full', label: 'Full', bend_semitones: 1.0, bend_release: false },
+  { id: 'half_rel', label: '1/2戻し', bend_semitones: 0.5, bend_release: true },
+  { id: 'full_rel', label: 'Full戻し', bend_semitones: 1.0, bend_release: true },
 ];
 
 export const QuickEditPopover: React.FC = () => {
@@ -122,8 +137,54 @@ export const QuickEditPopover: React.FC = () => {
     const next = exists
       ? note.articulations.filter((a) => a !== kind)
       : [...note.articulations, kind];
+    if (kind === 'bend') {
+      if (exists) {
+        void updateNote(note.note_id, {
+          articulations: next,
+          bend_semitones: null,
+          bend_release: false,
+        });
+      } else {
+        void updateNote(note.note_id, {
+          articulations: next,
+          bend_semitones: note.bend_semitones ?? 1.0,
+          bend_release: note.bend_release ?? false,
+        });
+      }
+      return;
+    }
     void updateNote(note.note_id, { articulations: next });
   };
+
+  const applyBendPreset = (preset: (typeof BEND_PRESETS)[number]) => {
+    if (preset.id === 'none') {
+      void updateNote(note.note_id, {
+        articulations: note.articulations.filter((a) => a !== 'bend'),
+        bend_semitones: null,
+        bend_release: false,
+      });
+      return;
+    }
+    const nextArts = note.articulations.includes('bend')
+      ? note.articulations
+      : [...note.articulations, 'bend' as ArticulationKind];
+    void updateNote(note.note_id, {
+      articulations: nextArts,
+      bend_semitones: preset.bend_semitones,
+      bend_release: preset.bend_release,
+    });
+  };
+
+  const isBendActive = note.articulations.includes('bend');
+  const activeBendPresetId: (typeof BEND_PRESETS)[number]['id'] = !isBendActive
+    ? 'none'
+    : (note.bend_semitones ?? 1.0) <= 0.75
+      ? note.bend_release
+        ? 'half_rel'
+        : 'half'
+      : note.bend_release
+        ? 'full_rel'
+        : 'full';
 
   const adjustFret = (delta: number) => {
     const nextFret = Math.max(0, Math.min(24, note.fret + delta));
@@ -167,7 +228,16 @@ export const QuickEditPopover: React.FC = () => {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => syncPlayer.previewNote(note.pitch_midi, note.articulations.includes('dead_note'))}
+            onClick={() =>
+              syncPlayer.previewNote(note.pitch_midi, note.articulations.includes('dead_note'), {
+                bendSemitones: note.articulations.includes('bend')
+                  ? (note.bend_semitones ?? 1.0)
+                  : 0,
+                bendRelease: Boolean(note.bend_release),
+                isPalmMute: note.articulations.includes('palm_mute'),
+                isVibrato: note.articulations.includes('vibrato'),
+              })
+            }
             title="この音を試聴"
             aria-label="音を試聴"
             className="p-1.5 rounded-lg text-slate-300 hover:text-amber-300 hover:bg-slate-800 transition cursor-pointer"
@@ -304,6 +374,7 @@ export const QuickEditPopover: React.FC = () => {
                 key={btn.kind}
                 type="button"
                 title={btn.short}
+                aria-pressed={active}
                 onClick={() => toggleArticulation(btn.kind)}
                 className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
                   active
@@ -315,7 +386,48 @@ export const QuickEditPopover: React.FC = () => {
               </button>
             );
           })}
+          <button
+            type="button"
+            title="チョーキング"
+            aria-pressed={isBendActive}
+            onClick={() => toggleArticulation('bend')}
+            className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+              isBendActive
+                ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                : 'bg-[#0d1117] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+            }`}
+          >
+            Bend
+          </button>
         </div>
+
+        {isBendActive && (
+          <div
+            className="flex flex-wrap items-center gap-1 pt-1"
+            role="group"
+            aria-label="チョーキング量"
+          >
+            <span className="text-[10px] text-slate-400 mr-1">Bend幅:</span>
+            {BEND_PRESETS.map((preset) => {
+              const selected = activeBendPresetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => applyBendPreset(preset)}
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-mono border transition cursor-pointer ${
+                    selected
+                      ? 'bg-amber-500/20 border-amber-500/60 text-amber-300 font-semibold'
+                      : 'bg-[#0d1117] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-600'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Footer: Confidence & Delete */}

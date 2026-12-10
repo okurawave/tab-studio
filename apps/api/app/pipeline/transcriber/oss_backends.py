@@ -21,9 +21,21 @@ NUM_GUITAR_PITCHES = GUITAR_MAX_MIDI - GUITAR_MIN_MIDI + 1
 
 # General MIDI guitar program numbers (24=Acoustic Nylon .. 31=Guitar Harmonics)
 GM_GUITAR_PROGRAMS = frozenset(range(24, 32))
-# General MIDI bass (32..39) and voice/choir (52..55) programs excluded from isolated guitar fallback
+# General MIDI bass (32..39), voice/choir (52..55), and synth lead (80..87) programs
 GM_BASS_PROGRAMS = frozenset(range(32, 40))
 GM_VOCAL_PROGRAMS = frozenset(range(52, 56))
+GM_SYNTH_LEAD_PROGRAMS = frozenset(range(80, 88))
+
+# Basic Pitch standard posterior grid constants (A0=MIDI 21, 256/22050 s/frame)
+BASIC_PITCH_MIDI_OFFSET = 21
+BASIC_PITCH_FRAME_DT = 256.0 / 22050.0
+
+_PROGRAM_KIND_PRIORITY: dict[str, int] = {
+    "guitar": 3,
+    "synth_lead": 2,
+    "bass_low": 1,
+    "bleed_candidate": 0,
+}
 
 # Default YourMT3 checkpoint relative path under <MT3_CHECKPOINT_DIR> (models/cache)
 _YOURMT3_DEFAULT_RELPATH = (
@@ -39,6 +51,47 @@ _YOURMT3_MODEL_CACHE: dict[tuple[str, str], Any] = {}
 
 def _midi_to_hz(midi: float) -> float:
     return 440.0 * (2.0 ** ((midi - 69.0) / 12.0))
+
+
+def load_stem_envelopes(path: Path | str | None) -> dict[str, np.ndarray] | None:
+    """Load optional `stem_envelopes.npz` produced by Stage 2 Demucs separation."""
+    if path is None:
+        return None
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        with np.load(str(p), allow_pickle=False) as data:
+            if "times" not in data.files:
+                return None
+            return {k: np.asarray(data[k], dtype=np.float32) for k in data.files}
+    except Exception:
+        return None
+
+
+def stem_envelope_level(
+    envelopes: dict[str, np.ndarray] | None,
+    key: str,
+    start_sec: float,
+    end_sec: float,
+    *,
+    agg: str = "mean",
+) -> float:
+    """Query aggregate RMS envelope level for a stem key over [start_sec, end_sec]."""
+    if envelopes is None or key not in envelopes or "times" not in envelopes:
+        return 0.0
+    times = envelopes["times"]
+    vals = envelopes[key]
+    if times.size == 0 or vals.size == 0:
+        return 0.0
+    lo = int(np.searchsorted(times, start_sec, side="left"))
+    hi = int(np.searchsorted(times, max(end_sec, start_sec + 0.05), side="right"))
+    lo = max(0, min(lo, vals.size - 1))
+    hi = max(lo + 1, min(hi, vals.size))
+    seg = vals[lo:hi]
+    if seg.size == 0:
+        return 0.0
+    return float(np.max(seg) if agg == "max" else np.mean(seg))
 
 
 def _suppress_harmonic_ghosts(
@@ -534,6 +587,121 @@ class BasicPitchTranscriber:
         # basic_pitch.inference.Model runs ONNX via CPUExecutionProvider
         return "cpu"
 
+    def _align_posteriors_to_uniform_grid(
+        self,
+        model_output: dict[str, Any],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Extract (note, onset, contour) posteriors aligned to exact 256/22050s uniform spacing."""
+        from basic_pitch.constants import ANNOT_N_FRAMES, AUDIO_SAMPLE_RATE, FFT_HOP
+        from basic_pitch.note_creation import model_frames_to_time
+
+        frame_dt = float(FFT_HOP) / float(AUDIO_SAMPLE_RATE)
+        note_raw = np.asarray(model_output["note"], dtype=np.float32)
+        onset_raw = np.asarray(model_output["onset"], dtype=np.float32)
+        contour_raw = np.asarray(model_output["contour"], dtype=np.float32)
+
+        n_raw = note_raw.shape[0]
+        if n_raw <= ANNOT_N_FRAMES:
+            return note_raw, onset_raw, contour_raw, frame_dt
+
+        # Basic Pitch's unwrapped 2-second chunks introduce ~10.3ms drift per window relative to
+        # k * (256 / 22050). Linearly resample onto an exact uniform k * frame_dt grid so lookups
+        # stay sample-accurate across multi-minute songs.
+        bp_times = np.asarray(model_frames_to_time(n_raw), dtype=np.float64)
+        t_end = float(bp_times[-1])
+        n_uni = max(1, int(np.floor(t_end / frame_dt)) + 1)
+        uni_times = np.arange(n_uni, dtype=np.float64) * frame_dt
+        idx_hi = np.clip(np.searchsorted(bp_times, uni_times, side="right"), 1, n_raw - 1)
+        idx_lo = idx_hi - 1
+        t_lo = bp_times[idx_lo]
+        t_hi = bp_times[idx_hi]
+        denom = np.maximum(t_hi - t_lo, 1e-9)
+        w = np.clip((uni_times - t_lo) / denom, 0.0, 1.0).astype(np.float32)[:, None]
+
+        note_uni = ((1.0 - w) * note_raw[idx_lo] + w * note_raw[idx_hi]).astype(np.float32)
+        onset_uni = ((1.0 - w) * onset_raw[idx_lo] + w * onset_raw[idx_hi]).astype(np.float32)
+        contour_uni = ((1.0 - w) * contour_raw[idx_lo] + w * contour_raw[idx_hi]).astype(np.float32)
+        return note_uni, onset_uni, contour_uni, frame_dt
+
+    def _note_events_to_raw_events(
+        self,
+        note_events: list[Any],
+        *,
+        min_duration_sec: float = 0.045,
+    ) -> list[RawNoteEvent]:
+        events: list[RawNoteEvent] = []
+        for item in note_events:
+            start_s = float(item[0])
+            end_s = float(item[1])
+            pitch = int(round(float(item[2])))
+            amp = float(item[3])
+            pitch_bends = item[4] if len(item) > 4 else None
+            if not (GUITAR_MIN_MIDI <= pitch <= GUITAR_MAX_MIDI):
+                continue
+            if end_s - start_s < min_duration_sec:
+                continue
+            art_hint: str | None = None
+            if pitch_bends:
+                bend_span = max(pitch_bends) - min(pitch_bends)
+                if bend_span >= 1.5:
+                    art_hint = "bend"
+            events.append(
+                RawNoteEvent(
+                    onset_sec=round(max(0.0, start_s), 4),
+                    offset_sec=round(max(start_s + min_duration_sec, end_s), 4),
+                    pitch_midi=pitch,
+                    confidence=round(float(np.clip(amp, 0.1, 0.99)), 3),
+                    articulation_hint=art_hint,
+                )
+            )
+        events = _merge_sustain_fragments(events)
+        events = _suppress_harmonic_ghosts(events, strict_dsp=False)
+        events.sort(key=lambda e: (e.onset_sec, e.pitch_midi))
+        return events
+
+    def predict_posteriors(
+        self,
+        wav_path: Path | str,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """Run bundled Basic Pitch ONNX model returning (note [T,88], onset [T,88], contour [T,264], frame_dt_sec)."""
+        from basic_pitch.inference import run_inference
+
+        model = self._get_cached_model()
+        model_output = run_inference(str(wav_path), model)
+        return self._align_posteriors_to_uniform_grid(model_output)
+
+    def transcribe_with_posteriors(
+        self,
+        guitar_wav_path: Path | str,
+        prefer_gpu: bool = True,
+        *,
+        onset_threshold: float = 0.52,
+        frame_threshold: float = 0.35,
+        minimum_note_length: float = 55.0,
+    ) -> tuple[list[RawNoteEvent], tuple[np.ndarray, np.ndarray, np.ndarray, float] | None, str]:
+        """Single-pass Basic Pitch inference returning both decoded notes and posterior tensors."""
+        del prefer_gpu
+        from basic_pitch.inference import predict
+
+        model = self._get_cached_model()
+        model_output, _, note_events = predict(
+            str(guitar_wav_path),
+            model_or_model_path=model,
+            onset_threshold=onset_threshold,
+            frame_threshold=frame_threshold,
+            minimum_note_length=minimum_note_length,
+            minimum_frequency=73.4,  # D2 (MIDI 38)
+            maximum_frequency=1396.9,  # F6 (MIDI 89)
+        )
+        min_dur = max(0.035, min(0.045, minimum_note_length / 1000.0))
+        events = self._note_events_to_raw_events(note_events, min_duration_sec=min_dur)
+        posteriors = (
+            self._align_posteriors_to_uniform_grid(model_output)
+            if isinstance(model_output, dict) and "note" in model_output
+            else None
+        )
+        return events, posteriors, self.preferred_device()
+
     def transcribe(
         self,
         guitar_wav_path: Path | str,
@@ -552,34 +720,7 @@ class BasicPitchTranscriber:
             minimum_frequency=73.4,  # D2 (MIDI 38)
             maximum_frequency=1396.9,  # F6 (MIDI 89)
         )
-        events: list[RawNoteEvent] = []
-        for item in note_events:
-            start_s = float(item[0])
-            end_s = float(item[1])
-            pitch = int(round(float(item[2])))
-            amp = float(item[3])
-            pitch_bends = item[4] if len(item) > 4 else None
-            if not (GUITAR_MIN_MIDI <= pitch <= GUITAR_MAX_MIDI):
-                continue
-            if end_s - start_s < 0.045:
-                continue
-            art_hint: str | None = None
-            if pitch_bends:
-                bend_span = max(pitch_bends) - min(pitch_bends)
-                if bend_span >= 1.5:
-                    art_hint = "bend"
-            events.append(
-                RawNoteEvent(
-                    onset_sec=round(max(0.0, start_s), 4),
-                    offset_sec=round(max(start_s + 0.045, end_s), 4),
-                    pitch_midi=pitch,
-                    confidence=round(float(np.clip(amp, 0.1, 0.99)), 3),
-                    articulation_hint=art_hint,
-                )
-            )
-        events = _merge_sustain_fragments(events)
-        events = _suppress_harmonic_ghosts(events, strict_dsp=False)
-        events.sort(key=lambda e: (e.onset_sec, e.pitch_midi))
+        events = self._note_events_to_raw_events(note_events, min_duration_sec=0.045)
         return events, self.preferred_device()
 
 
@@ -707,6 +848,7 @@ class YourMT3Transcriber:
         "polyphonic guitar notes (GM programs 24-31)."
     )
     supports_full_mix: bool = True
+    supports_aux_stems: bool = True
 
     def _find_cache_root(self) -> Path | None:
         env_dir = os.environ.get("MT3_CHECKPOINT_DIR")
@@ -810,6 +952,8 @@ class YourMT3Transcriber:
         midi_obj: Any,
         *,
         is_isolated_stem: bool,
+        stem_envelopes: dict[str, np.ndarray] | None = None,
+        include_bass_low: bool | None = None,
     ) -> list[RawNoteEvent]:
         import pretty_midi
 
@@ -821,9 +965,19 @@ class YourMT3Transcriber:
             buf.seek(0)
             pm = pretty_midi.PrettyMIDI(buf)
 
-        # Each tuple: (start_s, end_s, pitch, confidence, is_guitar)
-        selected: list[tuple[float, float, int, float, bool]] = []
-        bass_fallback: list[tuple[float, float, int, float, bool]] = []
+        # When running with stem_envelopes or inside HybridEnsembleTranscriber (include_bass_low=True),
+        # emit low 6th-string notes (MIDI 38..50, including Drop-D D2=38 and Eb2=39) that YourMT3+
+        # classifies under GM Bass (32..39) alongside regular guitar notes.
+        emit_bass_low_direct = (
+            bool(include_bass_low)
+            if include_bass_low is not None
+            else (stem_envelopes is not None)
+        )
+
+        # Each tuple: (start_s, end_s, pitch, confidence, program_kind)
+        selected: list[tuple[float, float, int, float, str]] = []
+        bleed_candidates: list[tuple[float, float, int, float, str]] = []
+        bass_fallback: list[tuple[float, float, int, float, str]] = []
 
         for inst in pm.instruments:
             if inst.is_drum:
@@ -831,6 +985,7 @@ class YourMT3Transcriber:
             is_guitar = inst.program in GM_GUITAR_PROGRAMS
             is_bass = inst.program in GM_BASS_PROGRAMS
             is_vocal = inst.program in GM_VOCAL_PROGRAMS
+            is_synth_lead = inst.program in GM_SYNTH_LEAD_PROGRAMS
             for note in inst.notes:
                 pitch = int(note.pitch)
                 start_s = float(note.start)
@@ -840,30 +995,82 @@ class YourMT3Transcriber:
                     continue
                 if end_s - start_s < 0.045:
                     continue
+
                 if is_guitar:
-                    conf = float(np.clip(0.68 + 0.28 * (vel / 127.0), 0.58, 0.98))
-                    selected.append((start_s, end_s, pitch, conf, True))
+                    conf = float(np.clip(0.68 + 0.28 * (vel / 127.0), 0.68, 0.98))
+                    selected.append((start_s, end_s, pitch, conf, "guitar"))
+                elif is_isolated_stem and is_synth_lead:
+                    # High-gain distorted lead guitar phrases are often labeled GM Synth Lead (80..87).
+                    if stem_envelopes is not None:
+                        g_rms = stem_envelope_level(stem_envelopes, "guitar", start_s, end_s)
+                        p_rms = stem_envelope_level(stem_envelopes, "piano", start_s, end_s)
+                        v_rms = stem_envelope_level(stem_envelopes, "vocals", start_s, end_s)
+                        if p_rms >= 0.55 * max(g_rms, 1e-6) or (
+                            v_rms >= 0.85 * max(g_rms, 1e-6) and g_rms < 0.025
+                        ):
+                            continue
+                    conf = float(np.clip(0.56 + 0.26 * (vel / 127.0), 0.56, 0.84))
+                    selected.append((start_s, end_s, pitch, conf, "synth_lead"))
+                elif is_isolated_stem and is_bass and (38 <= pitch <= 50):
+                    # Low palm-muted 6th-string power-chord roots (D2=38, Eb2=39, E2=40..D3=50)
+                    # on isolated guitar stems are frequently assigned to GM Bass 32..39.
+                    if stem_envelopes is not None:
+                        g_rms = stem_envelope_level(stem_envelopes, "guitar", start_s, end_s)
+                        b_rms = stem_envelope_level(stem_envelopes, "bass", start_s, end_s)
+                        g_mid_hi = stem_envelope_level(stem_envelopes, "guitar_mid_hi", start_s, end_s)
+                        # Reject pure bass-stem bleed when guitar stem is inactive
+                        if g_rms < 0.012 or (b_rms > 0.0 and g_rms < 0.30 * b_rms and g_mid_hi < 0.008):
+                            continue
+                    conf = float(np.clip(0.56 + 0.28 * (vel / 127.0), 0.56, 0.84))
+                    if emit_bass_low_direct:
+                        selected.append((start_s, end_s, pitch, conf, "bass_low"))
+                    else:
+                        bass_fallback.append((start_s, end_s, pitch, conf, "bass_low"))
                 elif is_isolated_stem and not is_bass and not is_vocal:
-                    # On an already-separated guitar stem (e.g. htdemucs_6s or solo guitar),
-                    # YourMT3+ sometimes classifies heavily overdriven/sustained guitar chords
-                    # or leads under Strings/Reed/Lead or synthetic plucks under Piano.
-                    conf = float(np.clip(0.58 + 0.30 * (vel / 127.0), 0.50, 0.90))
-                    selected.append((start_s, end_s, pitch, conf, False))
-                elif is_isolated_stem and is_bass and pitch >= 40:
-                    conf = float(np.clip(0.55 + 0.25 * (vel / 127.0), 0.48, 0.84))
-                    bass_fallback.append((start_s, end_s, pitch, conf, False))
+                    # Piano/keys (0..23), strings (40..51), brass/reed/pads: tag as bleed_candidate
+                    # with conservative base confidence (0.42..0.72) instead of high-confidence guitar.
+                    conf = float(np.clip(0.42 + 0.28 * (vel / 127.0), 0.42, 0.72))
+                    bleed_candidates.append((start_s, end_s, pitch, conf, "bleed_candidate"))
+
+        # Standalone conservative piano-bleed filtering when stem_envelopes is available
+        if bleed_candidates:
+            if stem_envelopes is not None:
+                # Count simultaneous bleed notes within +-50ms to identify keyboard chord spam
+                bleed_onsets = np.array([c[0] for c in bleed_candidates], dtype=np.float64)
+                for idx_c, item in enumerate(bleed_candidates):
+                    start_s, end_s, _pitch, _conf, _kind = item
+                    g_rms = stem_envelope_level(stem_envelopes, "guitar", start_s, end_s)
+                    p_rms = stem_envelope_level(stem_envelopes, "piano", start_s, end_s)
+                    v_rms = stem_envelope_level(stem_envelopes, "vocals", start_s, end_s)
+                    if p_rms >= 0.55 * max(g_rms, 1e-6):
+                        continue
+                    if v_rms >= 0.90 * max(g_rms, 1e-6) and g_rms < 0.025:
+                        continue
+                    sim_count = int(np.sum(np.abs(bleed_onsets - start_s) <= 0.050))
+                    if sim_count >= 3 and p_rms >= 0.35 * max(g_rms, 1e-6):
+                        continue
+                    selected.append(item)
+            else:
+                selected.extend(bleed_candidates)
 
         if is_isolated_stem and not selected and bass_fallback:
             selected = bass_fallback
 
         # Deduplicate near-identical overlapping notes of the same pitch (e.g. when YourMT3+
-        # emits the same distorted lead note on both prog=30 and prog=65 within 40ms).
-        selected.sort(key=lambda t: (t[2], t[0], -t[3]))
+        # emits the same note on both prog=29 guitar and prog=48 strings within 45ms).
+        # Prefer higher-priority program kinds (guitar > synth_lead > bass_low > bleed_candidate).
+        selected.sort(
+            key=lambda t: (t[2], t[0], -_PROGRAM_KIND_PRIORITY.get(t[4], 0), -t[3])
+        )
         deduped: list[RawNoteEvent] = []
-        for start_s, end_s, pitch, conf, _is_g in selected:
+        for start_s, end_s, pitch, conf, kind in selected:
             if deduped and deduped[-1].pitch_midi == pitch and (start_s - deduped[-1].onset_sec) <= 0.045:
                 deduped[-1].offset_sec = round(max(deduped[-1].offset_sec, end_s), 4)
                 deduped[-1].confidence = round(max(deduped[-1].confidence, conf), 3)
+                prev_prio = _PROGRAM_KIND_PRIORITY.get(deduped[-1].source_program_kind or "", -1)
+                curr_prio = _PROGRAM_KIND_PRIORITY.get(kind, -1)
+                if curr_prio > prev_prio:
+                    deduped[-1].source_program_kind = kind
                 continue
             deduped.append(
                 RawNoteEvent(
@@ -871,6 +1078,7 @@ class YourMT3Transcriber:
                     offset_sec=round(max(start_s + 0.045, end_s), 4),
                     pitch_midi=pitch,
                     confidence=round(conf, 3),
+                    source_program_kind=kind,
                 )
             )
         deduped.sort(key=lambda e: (e.onset_sec, e.pitch_midi))
@@ -881,10 +1089,15 @@ class YourMT3Transcriber:
         guitar_wav_path: Path | str,
         prefer_gpu: bool = True,
         full_mix_path: Path | str | None = None,
+        lead_aux_path: Path | str | None = None,
+        stem_envelopes_path: Path | str | None = None,
+        include_bass_low: bool | None = None,
     ) -> tuple[list[RawNoteEvent], str]:
+        del lead_aux_path
         import torch
 
         device_str = "cuda:0" if (prefer_gpu and torch.cuda.is_available()) else "cpu"
+        stem_envelopes = load_stem_envelopes(stem_envelopes_path)
 
         # Primary path: `mt3-infer` (YPTF.MoE+Multi PyTorch checkpoint)
         if importlib.util.find_spec("mt3_infer") is not None:
@@ -918,6 +1131,8 @@ class YourMT3Transcriber:
             events = self._extract_guitar_events_from_midi(
                 midi_obj,
                 is_isolated_stem=is_isolated,
+                stem_envelopes=stem_envelopes,
+                include_bass_low=include_bass_low,
             )
             return events, device_str
 

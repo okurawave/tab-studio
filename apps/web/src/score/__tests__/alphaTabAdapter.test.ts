@@ -1,7 +1,11 @@
 import * as alphaTab from '@coderline/alphatab';
 import { describe, expect, it } from 'vitest';
-import { PPQ, type GuitarScore } from '../../types/api';
-import { guitarScoreToAlphaTex, resolveAlphaTexDuration } from '../alphaTabAdapter';
+import { PPQ, type GuitarScore, type ScoreTrack, type TabNote } from '../../types/api';
+import {
+  guitarScoreToAlphaTex,
+  multiTrackScoresToAlphaTex,
+  resolveAlphaTexDuration,
+} from '../alphaTabAdapter';
 
 function makeSampleScore(): GuitarScore {
   return {
@@ -317,5 +321,224 @@ describe('alphaTabAdapter', () => {
     const bar1Beats = parsed.tracks[0].staves[0].bars[1].voices[0].beats;
     expect(bar1Beats[0].tupletNumerator).toBe(3);
     expect(bar1Beats[3].notes[0].isTieDestination).toBe(true);
+  });
+
+  it('renders and parses all 9 articulations, bend curves, and slide variants cleanly', () => {
+    const makeNote = (
+      id: string,
+      fret: number,
+      stringNumber: number,
+      extra: Partial<TabNote> = {}
+    ): TabNote => ({
+      note_id: id,
+      pitch_midi: 64 + fret,
+      string_number: stringNumber,
+      fret,
+      velocity: 90,
+      confidence: 0.9,
+      tied_from_prev: false,
+      articulations: [],
+      user_locked: false,
+      ...extra,
+    });
+
+    const score: GuitarScore = {
+      ppq: PPQ,
+      bpm: 120,
+      time_signature: [4, 4],
+      tempo_multiplier: 1,
+      beat_offset: 0,
+      setup: {
+        tuning_name: 'Standard',
+        open_strings_midi: [64, 59, 55, 50, 45, 40],
+        capo_fret: 0,
+        is_acoustic: false,
+        fingering_mode: 'standard',
+      },
+      beat_anchors: [{ tick: 0, time_ms: 0 }],
+      measures: [
+        {
+          index: 0,
+          start_tick: 0,
+          numerator: 4,
+          denominator: 4,
+          bpm: 120,
+          chords: [],
+          beats: [
+            {
+              beat_id: 'b0',
+              start_tick: 0,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [
+                makeNote('n_bend_half', 7, 2, {
+                  articulations: ['bend'],
+                  bend_semitones: 0.5,
+                  bend_release: false,
+                }),
+              ],
+            },
+            {
+              beat_id: 'b1',
+              start_tick: 480,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [
+                makeNote('n_bend_full_rel', 7, 2, {
+                  articulations: ['bend', 'vibrato'],
+                  bend_semitones: 1.0,
+                  bend_release: true,
+                }),
+              ],
+            },
+            {
+              beat_id: 'b2',
+              start_tick: 960,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [
+                makeNote('n_bend_15', 9, 2, {
+                  articulations: ['bend'],
+                  bend_semitones: 1.5,
+                  bend_release: false,
+                }),
+              ],
+            },
+            {
+              beat_id: 'b3',
+              start_tick: 1440,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [makeNote('n_pm', 0, 6, { articulations: ['palm_mute'] })],
+            },
+            {
+              beat_id: 'b4',
+              start_tick: 1920,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [makeNote('n_tap', 12, 1, { articulations: ['tap'] })],
+            },
+            {
+              beat_id: 'b5',
+              start_tick: 2400,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [
+                makeNote('n_slide_in', 5, 3, {
+                  articulations: ['slide', 'hammer_on'],
+                  slide_type: 'in_up',
+                }),
+              ],
+            },
+            {
+              beat_id: 'b6',
+              start_tick: 2880,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [
+                makeNote('n_slide_out', 7, 3, {
+                  articulations: ['slide'],
+                  slide_type: 'out_down',
+                }),
+              ],
+            },
+            {
+              beat_id: 'b7',
+              start_tick: 3360,
+              duration_tick: 480,
+              tuplet: null,
+              dotted: false,
+              is_rest: false,
+              strum_direction: null,
+              notes: [makeNote('n_harm', 12, 1, { articulations: ['harmonic'] })],
+            },
+          ],
+        },
+      ],
+    };
+
+    const tex = guitarScoreToAlphaTex(score, { title: 'Articulation Matrix' });
+    expect(tex).toContain('{b (0 2)}');
+    expect(tex).toContain('{v b (0 4 0)}');
+    expect(tex).toContain('{b (0 6)}');
+    expect(tex).toContain('{pm}');
+    expect(tex).toContain('{tt}');
+    expect(tex).toContain('{h sib}');
+    expect(tex).toContain('{sod}');
+    expect(tex).toContain('{nh}');
+
+    const importer = new alphaTab.importer.AlphaTexImporter();
+    importer.initFromString(tex, new alphaTab.Settings());
+    const parsed = importer.readScore();
+    const beats = parsed.tracks[0].staves[0].bars[0].voices[0].beats;
+
+    expect(beats[0].notes[0].bendPoints?.map((p) => p.value)).toEqual([0, 2]);
+    expect(beats[1].notes[0].bendPoints?.map((p) => p.value)).toEqual([0, 4, 4, 0]);
+    expect(beats[1].notes[0].vibrato).toBe(alphaTab.model.VibratoType.Slight);
+    expect(beats[2].notes[0].bendPoints?.map((p) => p.value)).toEqual([0, 6]);
+    expect(beats[3].notes[0].isPalmMute).toBe(true);
+    expect(beats[4].tap).toBe(true);
+    expect(beats[5].notes[0].slideInType).toBe(alphaTab.model.SlideInType.IntoFromBelow);
+    expect(beats[5].notes[0].isHammerPullOrigin).toBe(true);
+    expect(beats[6].notes[0].slideOutType).toBe(alphaTab.model.SlideOutType.OutDown);
+    expect(beats[7].notes[0].harmonicType).toBe(alphaTab.model.HarmonicType.Natural);
+  });
+
+  it('generates valid multi-track alphaTex for Lead + Rhythm dual-staff display', () => {
+    const baseScore = makeSampleScore();
+    const leadTrack: ScoreTrack = {
+      track_id: 'trk_lead',
+      role: 'lead',
+      name: 'Lead Guitar',
+      score: baseScore,
+    };
+    const rhythmTrack: ScoreTrack = {
+      track_id: 'trk_rhythm',
+      role: 'rhythm',
+      name: 'Rhythm Guitar',
+      score: {
+        ...baseScore,
+        setup: { ...baseScore.setup, capo_fret: 0 },
+      },
+    };
+
+    const tex = multiTrackScoresToAlphaTex([leadTrack, rhythmTrack], {
+      title: 'Dual Track Demo',
+      artist: 'Tab Studio',
+    });
+
+    expect(tex).toContain('\\track "Lead Guitar"');
+    expect(tex).toContain('\\track "Rhythm Guitar"');
+
+    const importer = new alphaTab.importer.AlphaTexImporter();
+    importer.initFromString(tex, new alphaTab.Settings());
+    const parsed = importer.readScore();
+
+    expect(parsed.tracks.length).toBe(2);
+    expect(parsed.tracks[0].name).toBe('Lead Guitar');
+    expect(parsed.tracks[1].name).toBe('Rhythm Guitar');
+    expect(parsed.tracks[0].staves[0].capo).toBe(2);
+    expect(parsed.tracks[1].staves[0].capo).toBe(0);
   });
 });

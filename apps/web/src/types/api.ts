@@ -10,7 +10,14 @@ export type ArticulationKind =
   | 'slide'
   | 'bend'
   | 'dead_note'
-  | 'harmonic';
+  | 'harmonic'
+  | 'palm_mute'
+  | 'vibrato'
+  | 'tap';
+
+export type SlideType = 'shift' | 'in_up' | 'out_down';
+
+export type TrackRole = 'main' | 'lead' | 'rhythm';
 
 export type ProjectStatus = 'queued' | 'processing' | 'ready' | 'failed';
 
@@ -42,6 +49,9 @@ export interface TabNote {
   tied_from_prev: boolean;
   articulations: ArticulationKind[];
   user_locked: boolean;
+  bend_semitones?: number | null;
+  bend_release?: boolean;
+  slide_type?: SlideType | null;
 }
 
 export interface ScoreBeat {
@@ -107,6 +117,13 @@ export interface GuitarScore {
   measures: ScoreMeasure[];
 }
 
+export interface ScoreTrack {
+  track_id: string;
+  role: TrackRole;
+  name: string;
+  score: GuitarScore;
+}
+
 export interface MediaAssets {
   has_full_mix: boolean;
   has_guitar: boolean;
@@ -138,6 +155,8 @@ export interface Project {
   media: MediaAssets;
   analysis: AnalysisInfo;
   score: GuitarScore;
+  tracks?: ScoreTrack[];
+  active_track_id?: string | null;
   capo_candidates: CapoCandidate[];
   raw_notes: RawNoteEvent[];
   warnings: string[];
@@ -220,13 +239,18 @@ export type ScorePatchPayload =
       fret?: number;
       pitch_midi?: number;
       articulations?: ArticulationKind[];
+      bend_semitones?: number | null;
+      bend_release?: boolean;
+      slide_type?: SlideType | null;
       delete?: boolean;
+      track_id?: string | null;
     }
   | {
       action: 'shift_string';
       note_id: string;
       target_string?: number;
       delta_string?: number;
+      track_id?: string | null;
     }
   | {
       action: 'set_setup';
@@ -235,15 +259,22 @@ export type ScorePatchPayload =
       capo_fret: number;
       is_acoustic?: boolean;
       fingering_mode?: FingeringMode;
+      track_id?: string | null;
     }
   | {
       action: 'regrid_rhythm';
       tempo_multiplier: number;
       beat_offset: number;
+      track_id?: string | null;
     }
   | {
       action: 'replace_score';
       score: GuitarScore;
+      track_id?: string | null;
+    }
+  | {
+      action: 'select_track';
+      track_id: string;
     };
 
 export type MediaAssetKind = 'full_mix' | 'guitar' | 'backing' | 'video';

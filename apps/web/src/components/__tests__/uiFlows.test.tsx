@@ -5,8 +5,9 @@ import { apiClient } from '../../api/client';
 import { ExportMenu } from '../ExportMenu';
 import { HomeScreen } from '../HomeScreen';
 import { QuickEditPopover } from '../QuickEditPopover';
+import { TopStudioBar } from '../TopStudioBar';
 import { useStudioStore } from '../../store/useStudioStore';
-import { PPQ, type Project } from '../../types/api';
+import { PPQ, type GuitarScore, type Project } from '../../types/api';
 
 function sampleProject(): Project {
   return {
@@ -115,6 +116,7 @@ describe('Studio UI flows', () => {
       activeProjectId: null,
       activeProject: null,
       selectedNote: null,
+      showDualTracks: false,
       lastCorpusSave: null,
       errorBanner: null,
       toast: null,
@@ -232,5 +234,138 @@ describe('Studio UI flows', () => {
 
     await user.click(screen.getByRole('menuitem', { name: /PDF \/ 印刷/ }));
     expect(onPrint).toHaveBeenCalledTimes(1);
+  });
+
+  it('QuickEditPopover supports P.M., Vibrato, Tap, and inline Bend preset selection', async () => {
+    const user = userEvent.setup();
+    const proj = sampleProject();
+    useStudioStore.setState({
+      view: 'studio',
+      activeProjectId: proj.project_id,
+      activeProject: proj,
+      selectedNote: { measureIndex: 0, beatId: 'b0', noteId: 'n1' },
+    });
+
+    const patchSpy = vi
+      .spyOn(apiClient, 'patchScore')
+      .mockImplementation(async () => useStudioStore.getState().activeProject!);
+
+    render(<QuickEditPopover />);
+
+    await user.click(screen.getByRole('button', { name: 'P.M.' }));
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'proj_demo',
+      expect.objectContaining({
+        action: 'update_note',
+        note_id: 'n1',
+        articulations: ['palm_mute'],
+      })
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Vibrato' }));
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'proj_demo',
+      expect.objectContaining({
+        action: 'update_note',
+        note_id: 'n1',
+        articulations: ['palm_mute', 'vibrato'],
+      })
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Tap' }));
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'proj_demo',
+      expect.objectContaining({
+        action: 'update_note',
+        note_id: 'n1',
+        articulations: ['palm_mute', 'vibrato', 'tap'],
+      })
+    );
+
+    // Enable Bend -> reveals inline preset row
+    await user.click(screen.getByRole('button', { name: 'Bend' }));
+    expect(screen.getByRole('group', { name: 'チョーキング量' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '1/2戻し' }));
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'proj_demo',
+      expect.objectContaining({
+        action: 'update_note',
+        note_id: 'n1',
+        bend_semitones: 0.5,
+        bend_release: true,
+      })
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Full' }));
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'proj_demo',
+      expect.objectContaining({
+        action: 'update_note',
+        note_id: 'n1',
+        bend_semitones: 1.0,
+        bend_release: false,
+      })
+    );
+
+    await user.click(screen.getByRole('button', { name: 'なし' }));
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      'proj_demo',
+      expect.objectContaining({
+        action: 'update_note',
+        note_id: 'n1',
+        bend_semitones: null,
+        bend_release: false,
+      })
+    );
+  });
+
+  it('TopStudioBar renders track selector and dual-track toggle when multiple tracks exist', async () => {
+    const user = userEvent.setup();
+    const baseProj = sampleProject();
+    const leadScore: GuitarScore = { ...baseProj.score, bpm: 124 };
+    const rhythmScore: GuitarScore = { ...baseProj.score, bpm: 120 };
+    const multiProj: Project = {
+      ...baseProj,
+      active_track_id: 'trk_main',
+      tracks: [
+        { track_id: 'trk_main', role: 'main', name: 'Main Guitar', score: baseProj.score },
+        { track_id: 'trk_lead', role: 'lead', name: 'Lead Guitar', score: leadScore },
+        { track_id: 'trk_rhythm', role: 'rhythm', name: 'Rhythm Guitar', score: rhythmScore },
+      ],
+    };
+
+    useStudioStore.setState({
+      view: 'studio',
+      activeProjectId: multiProj.project_id,
+      activeProject: multiProj,
+      showDualTracks: false,
+    });
+
+    const patchSpy = vi.spyOn(apiClient, 'patchScore').mockResolvedValue({
+      ...multiProj,
+      active_track_id: 'trk_lead',
+      score: leadScore,
+    });
+
+    render(<TopStudioBar onPrintPdf={vi.fn()} />);
+
+    const trackGroup = screen.getByRole('group', { name: 'パート切替' });
+    expect(trackGroup).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Main統合' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Lead' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Rhythm' })).toBeInTheDocument();
+
+    const dualBtn = screen.getByRole('button', { name: '2段表示' });
+    await user.click(dualBtn);
+    expect(useStudioStore.getState().showDualTracks).toBe(true);
+    expect(dualBtn).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(screen.getByRole('button', { name: 'Lead' }));
+    expect(useStudioStore.getState().showDualTracks).toBe(false);
+    expect(patchSpy).toHaveBeenCalledWith('proj_demo', {
+      action: 'select_track',
+      track_id: 'trk_lead',
+    });
   });
 });

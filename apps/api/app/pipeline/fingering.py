@@ -29,6 +29,9 @@ from app.domain.tunings import (
 
 BEAM_WIDTH = 28
 
+_NATURAL_HARMONIC_FRETS = frozenset({12, 7, 5, 9, 4, 19})
+_PRIMARY_HARMONIC_FRETS = frozenset({12, 7, 5})
+
 _MODE_WEIGHTS: dict[FingeringMode, dict[str, float]] = {
     FingeringMode.STANDARD: {
         "move": 0.95,
@@ -262,6 +265,8 @@ class _Placement:
     locked: bool = False
     tied_from_prev: bool = False
     legato: bool = False
+    articulations: tuple[str, ...] = ()
+    timbre_brightness: float | None = None
 
 
 def _active_chord_shapes(
@@ -284,9 +289,11 @@ def _candidates_for_note(
     note: TabNote,
     setup: InstrumentSetup,
     locked_override: tuple[int, int] | None,
+    timbre_brightness: float | None = None,
 ) -> list[_Placement]:
+    art_vals = tuple(art.value for art in note.articulations)
     is_legato = any(
-        art in (ArticulationKind.HAMMER_ON, ArticulationKind.PULL_OFF, ArticulationKind.SLIDE)
+        art in (ArticulationKind.HAMMER_ON, ArticulationKind.PULL_OFF, ArticulationKind.SLIDE, ArticulationKind.TAP)
         for art in note.articulations
     )
     if locked_override is not None:
@@ -300,6 +307,8 @@ def _candidates_for_note(
                 locked=True,
                 tied_from_prev=note.tied_from_prev,
                 legato=is_legato,
+                articulations=art_vals,
+                timbre_brightness=timbre_brightness,
             )
         ]
     if note.user_locked:
@@ -320,6 +329,8 @@ def _candidates_for_note(
                     locked=True,
                     tied_from_prev=note.tied_from_prev,
                     legato=is_legato,
+                    articulations=art_vals,
+                    timbre_brightness=timbre_brightness,
                 )
             ]
 
@@ -342,6 +353,8 @@ def _candidates_for_note(
             locked=False,
             tied_from_prev=note.tied_from_prev,
             legato=is_legato,
+            articulations=art_vals,
+            timbre_brightness=timbre_brightness,
         )
         for s, f in positions
     ]
@@ -490,9 +503,20 @@ def _idiom_voicing_bonus(
 
     # Adjacent-string double-stops (3rds, 4ths, 6ths) with compact fret delta (0..2)
     if str_gap == 1 and pitch_iv in (3, 4, 5, 8, 9) and abs(fret_delta) <= 2:
-        if a.string_number <= 4:
-            return -1.45 if electric else -1.10
-        return -0.90 if electric else -0.75
+        if abs(fret_delta) <= 1:
+            base = (-1.45 if electric else -1.10) if a.string_number <= 4 else (-0.90 if electric else -0.75)
+        else:
+            # 2-fret diagonal double-stops are playable but less compact than 0-1 fret shapes
+            base = (-0.95 if electric else -0.80) if a.string_number <= 4 else (-0.65 if electric else -0.55)
+        # Compact 1-finger same-fret adjacent double-stop barre (e.g. 7/7, 9/9 on strings 3-2 or 4-3)
+        if (
+            electric
+            and fret_delta == 0
+            and (a.string_number, b.string_number) in ((3, 2), (4, 3))
+            and 3 <= a.fret <= 15
+        ):
+            base -= 0.85
+        return base
 
     # 1-string-skip 6ths on mid/treble strings: e.g. (3,1) or (4,2) with small fret delta
     if str_gap == 2 and pitch_iv in (8, 9) and a.string_number <= 4 and abs(fret_delta) <= 2:
@@ -516,6 +540,36 @@ def _local_combo_cost(
             cost -= weights["open_bonus"] * acoustic_open_mult
         else:
             cost += _fret_cost(p.string_number, p.fret, setup, weights)
+
+        # Soft acoustic timbre string-gauge prior (strictly <= +/-0.45, weaker than biomechanics/idioms)
+        if p.timbre_brightness is not None and not p.locked:
+            tb = float(np.clip(p.timbre_brightness, 0.0, 1.0))
+            if tb < 0.38:
+                strength = (0.38 - tb) / 0.38
+                if p.string_number in (3, 4) and 3 <= p.fret <= 14:
+                    cost -= 0.35 * strength
+                elif p.string_number in (1, 2) and p.fret <= 4:
+                    cost += 0.30 * strength
+            elif tb > 0.65:
+                strength = (tb - 0.65) / 0.35
+                if p.string_number in (1, 2) and p.fret <= 7:
+                    cost -= 0.35 * strength
+                elif p.string_number in (3, 4) and p.fret >= 7:
+                    cost += 0.25 * strength
+
+        # Physical articulation local constraints (bends cannot use open strings; harmonics favor node frets)
+        if "bend" in p.articulations:
+            if p.fret == 0:
+                cost += 6.0 + weights["open_bonus"] * acoustic_open_mult
+            elif p.fret == 1 and not setup.is_acoustic:
+                cost += 1.8
+            elif p.fret >= 2 and p.string_number <= 3:
+                cost -= 0.45
+        if "harmonic" in p.articulations:
+            if p.fret in _NATURAL_HARMONIC_FRETS:
+                cost -= 2.5
+                if p.fret in _PRIMARY_HARMONIC_FRETS:
+                    cost -= 0.35
 
     # Biomechanical fret span cost (saturates beyond impossible >6-fret spans so
     # an unplayable wide interval never drags bass notes onto 6th-string high frets)
@@ -568,6 +622,7 @@ def _enumerate_beat_states(
     weights: dict[str, float],
     chord_shapes: list[dict[int, int]],
     locked_notes: dict[str, tuple[int, int]],
+    note_timbre: dict[str, float] | None = None,
 ) -> list[tuple[_Placement, ...]]:
     notes = list(beat.notes)
     if not notes:
@@ -616,14 +671,18 @@ def _enumerate_beat_states(
     def _find_combos(subset: list[TabNote]) -> list[tuple[_Placement, ...]]:
         per_note_cands = []
         for n in subset:
-            cands = _candidates_for_note(n, setup, locked_notes.get(n.note_id))
-            cands.sort(
-                key=lambda p: (
-                    -1.0 if p.fret == 0 else _fret_cost(p.string_number, p.fret, setup, weights),
-                    p.fret,
-                    p.string_number,
-                )
-            )
+            tb = note_timbre.get(n.note_id) if note_timbre else None
+            cands = _candidates_for_note(n, setup, locked_notes.get(n.note_id), timbre_brightness=tb)
+
+            def _cand_sort_key(p: _Placement) -> tuple[float, int, int]:
+                base = -1.0 if p.fret == 0 else _fret_cost(p.string_number, p.fret, setup, weights)
+                if "bend" in p.articulations and p.fret == 0:
+                    base += 8.0
+                if "harmonic" in p.articulations and p.fret in _NATURAL_HARMONIC_FRETS:
+                    base -= 3.0
+                return (base, p.fret, p.string_number)
+
+            cands.sort(key=_cand_sort_key)
             per_note_cands.append(cands)
 
         wound_limit = 9 if setup.is_acoustic else 12
@@ -686,6 +745,22 @@ def _shift_cost_units(delta: float) -> float:
     return 6.6 + 0.25 * (delta - 8.0)
 
 
+def _is_double_stop_or_octave(combo: tuple[_Placement, ...]) -> bool:
+    if len(combo) != 2:
+        return False
+    a, b = sorted(combo, key=lambda p: p.pitch_midi)
+    iv = b.pitch_midi - a.pitch_midi
+    str_gap = a.string_number - b.string_number
+    fret_delta = b.fret - a.fret
+    if iv == 12 and str_gap == 2 and 0 <= fret_delta <= 3:
+        return True
+    if str_gap == 1 and iv in (3, 4, 5, 8, 9) and abs(fret_delta) <= 2:
+        return True
+    if str_gap == 2 and iv in (8, 9) and a.string_number <= 4 and abs(fret_delta) <= 2:
+        return True
+    return False
+
+
 def _transition_cost(
     prev: tuple[_Placement, ...],
     curr: tuple[_Placement, ...],
@@ -736,7 +811,16 @@ def _transition_cost(
     curr_str = float(np.mean([p.string_number for p in curr])) if curr else 3.0
     cost = weights["move"] * gap_scale * move + weights["string_cross"] * abs(curr_str - prev_str)
 
-    # Strong continuity for tied notes, legato, and repeated pitches across consecutive beats
+    # Phrase continuity for consecutive double-stops or octave runs on the exact same string pair
+    if (
+        gap_ticks <= 1920
+        and _is_double_stop_or_octave(prev)
+        and _is_double_stop_or_octave(curr)
+        and {p.string_number for p in prev} == {p.string_number for p in curr}
+    ):
+        cost -= 1.35
+
+    # Strong continuity for tied notes, legato/articulations, and repeated pitches across consecutive beats
     prev_by_pitch = {p.pitch_midi: p for p in prev}
     for p in curr:
         match = prev_by_pitch.get(p.pitch_midi)
@@ -746,12 +830,30 @@ def _transition_cost(
                     cost -= 8.0
                 else:
                     cost += 12.0
-        elif p.legato and len(prev) == 1 and len(curr) == 1:
-            # Hammer-on, pull-off, slide happen on the same string
-            if prev[0].string_number == p.string_number:
-                cost -= 4.5
-            else:
-                cost += 5.0
+        elif p.legato:
+            same_str_prev = [pn for pn in prev if pn.string_number == p.string_number]
+            if "hammer_on" in p.articulations:
+                if any(p.fret > pn.fret for pn in same_str_prev):
+                    cost -= 5.0
+                else:
+                    cost += 6.5
+            if "pull_off" in p.articulations:
+                if any(p.fret < pn.fret for pn in same_str_prev):
+                    cost -= 5.0
+                else:
+                    cost += 6.5
+            if "tap" in p.articulations:
+                if any(p.fret >= pn.fret + 4 for pn in same_str_prev):
+                    cost -= 5.0
+                elif any(p.fret > pn.fret for pn in same_str_prev):
+                    cost -= 1.0
+                else:
+                    cost += 6.5
+            if "slide" in p.articulations:
+                if any(p.fret != pn.fret for pn in same_str_prev):
+                    cost -= 4.5
+                else:
+                    cost += 5.0
         elif match is not None and gap_ticks <= 960:
             if match.string_number == p.string_number and match.fret == p.fret:
                 cost -= 0.35
@@ -763,6 +865,7 @@ def solve_fingering(
     score: GuitarScore,
     setup: InstrumentSetup | None = None,
     locked_notes: dict[str, tuple[int, int]] | None = None,
+    note_timbre: dict[str, float] | None = None,
 ) -> GuitarScore:
     """Stage 6: Viterbi biomechanical guitar fretboard solver preserving 100% of user_locked notes."""
     out = score.model_copy(deep=True)
@@ -791,7 +894,7 @@ def solve_fingering(
     all_local: list[list[float]] = []
     for beat, chord in beat_entries:
         shapes = _active_chord_shapes(chord, active_setup)
-        states = _enumerate_beat_states(beat, active_setup, weights, shapes, locks)
+        states = _enumerate_beat_states(beat, active_setup, weights, shapes, locks, note_timbre=note_timbre)
         local_costs = [_local_combo_cost(st, active_setup, weights, shapes) for st in states]
         all_states.append(states)
         all_local.append(local_costs)
@@ -885,6 +988,29 @@ def solve_fingering(
             note.user_locked = p.locked
             surviving.append(note)
         beat.notes = surviving
+
+    # Post-Viterbi physical consistency cleansing pass: strip impossible cross-string or
+    # wrong-direction hammer_on / pull_off / tap tags on unlocked notes.
+    for t, (beat, _) in enumerate(beat_entries):
+        prev_notes = beat_entries[t - 1][0].notes if t > 0 else []
+        for note in beat.notes:
+            if note.user_locked or not note.articulations:
+                continue
+            same_str_prev = [pn for pn in prev_notes if pn.string_number == note.string_number]
+            cleaned: list[ArticulationKind] = []
+            for art in note.articulations:
+                if art == ArticulationKind.HAMMER_ON:
+                    if t > 0 and any(note.fret > pn.fret for pn in same_str_prev):
+                        cleaned.append(art)
+                elif art == ArticulationKind.PULL_OFF:
+                    if t > 0 and any(note.fret < pn.fret for pn in same_str_prev):
+                        cleaned.append(art)
+                elif art == ArticulationKind.TAP:
+                    if t > 0 and any(note.fret >= pn.fret + 4 for pn in same_str_prev):
+                        cleaned.append(art)
+                else:
+                    cleaned.append(art)
+            note.articulations = cleaned
 
     return out
 

@@ -69,33 +69,80 @@ def _parse_articulation(hint: str | None) -> list[ArticulationKind]:
         return []
 
 
+def _extract_articulations(ev: RawNoteEvent) -> list[ArticulationKind]:
+    """Combine `ev.articulations` and legacy `ev.articulation_hint`, deduplicating in order."""
+    result: list[ArticulationKind] = []
+    seen: set[ArticulationKind] = set()
+    for art in ev.articulations or ():
+        if art not in seen:
+            seen.add(art)
+            result.append(art)
+    for art in _parse_articulation(ev.articulation_hint):
+        if art not in seen:
+            seen.add(art)
+            result.append(art)
+    return result
+
+
 def _filter_ghost_notes(raw_notes: Sequence[RawNoteEvent]) -> list[RawNoteEvent]:
-    """Filter out ultra-short and low-confidence harmonic ghost artifacts."""
+    """Filter out ultra-short and low-confidence harmonic ghost artifacts while preserving crisp 32nd/dead notes."""
     kept: list[RawNoteEvent] = []
     for note in raw_notes:
         dur = note.offset_sec - note.onset_sec
-        if dur < 0.045:
-            continue
-        if dur < 0.075 and note.confidence < 0.35:
-            continue
-        if note.confidence < 0.12:
-            continue
+        arts = _extract_articulations(note)
+        is_dead = ArticulationKind.DEAD_NOTE in arts
+        if is_dead:
+            if dur < 0.025 or note.confidence < 0.45:
+                continue
+        else:
+            if dur < 0.032:
+                continue
+            if dur < 0.045 and note.confidence < 0.70:
+                continue
+            if dur < 0.075 and note.confidence < 0.35:
+                continue
+            if note.confidence < 0.12:
+                continue
         kept.append(note)
     kept.sort(key=lambda n: (n.onset_sec, n.pitch_midi))
     return kept
 
 
-def _cluster_strums(events: Sequence[RawNoteEvent], window_sec: float = 0.040) -> list[_NoteCluster]:
-    """Cluster near-simultaneous chord strums within `window_sec` (40ms) into unified clusters."""
+def _cluster_strums(
+    events: Sequence[RawNoteEvent],
+    window_sec: float = 0.040,
+    seq_melodic_split_sec: float = 0.035,
+) -> list[_NoteCluster]:
+    """Cluster near-simultaneous chord strums within `window_sec` while preserving rapid sequential melodic notes."""
     if not events:
         return []
     clusters: list[_NoteCluster] = []
     cur: list[RawNoteEvent] = [events[0]]
     cur_start = events[0].onset_sec
+    n = len(events)
 
-    for ev in events[1:]:
-        if ev.onset_sec - cur_start <= window_sec:
-            cur.append(ev)
+    for idx in range(1, n):
+        ev = events[idx]
+        dt_from_start = ev.onset_sec - cur_start
+        dt_from_prev = ev.onset_sec - cur[-1].onset_sec
+
+        if dt_from_start <= window_sec:
+            # Avoid collapsing distinct rapid sequential melodic/tapping notes (IOI >= 35ms)
+            # into a simultaneous chord when they are not part of a >= 3-note chord strum.
+            has_third_in_strum = (idx + 1 < n) and (events[idx + 1].onset_sec - cur_start <= window_sec)
+            if (
+                len(cur) == 1
+                and not has_third_in_strum
+                and dt_from_prev >= seq_melodic_split_sec
+                and ev.pitch_midi != cur[0].pitch_midi
+                and cur[0].confidence >= 0.55
+                and ev.confidence >= 0.55
+            ):
+                clusters.append(_finalize_cluster(cur))
+                cur = [ev]
+                cur_start = ev.onset_sec
+            else:
+                cur.append(ev)
         else:
             clusters.append(_finalize_cluster(cur))
             cur = [ev]
@@ -187,6 +234,7 @@ def _initial_tab_note(
     ev: RawNoteEvent,
     setup: InstrumentSetup,
     tied_from_prev: bool = False,
+    note_timbre_out: dict[str, float] | None = None,
 ) -> TabNote:
     """Create a TabNote with a valid provisional string/fret (later optimized by solve_fingering)."""
     string_num = ev.string_hint
@@ -200,29 +248,41 @@ def _initial_tab_note(
             string_num, fret = 6, 0
 
     vel = int(min(127, max(40, round(55 + 65 * ev.confidence))))
+    note_id = new_id("note")
+    if note_timbre_out is not None and ev.timbre_brightness is not None:
+        note_timbre_out[note_id] = float(ev.timbre_brightness)
+
     return TabNote(
-        note_id=new_id("note"),
+        note_id=note_id,
         pitch_midi=ev.pitch_midi,
         string_number=string_num,
         fret=fret,
         velocity=vel,
         confidence=round(float(ev.confidence), 3),
         tied_from_prev=tied_from_prev,
-        articulations=[] if tied_from_prev else _parse_articulation(ev.articulation_hint),
+        articulations=[] if tied_from_prev else _extract_articulations(ev),
+        bend_semitones=None if tied_from_prev else ev.bend_semitones,
+        bend_release=False if tied_from_prev else bool(ev.bend_release),
+        slide_type=None if tied_from_prev else ev.slide_type,
         user_locked=False,
     )
 
 
-def _emit_rest_beats(start_tick: int, end_tick: int, prefer_triplet: bool = False) -> list[ScoreBeat]:
-    """Emit explicit rest beats covering `[start_tick, end_tick)` cleanly."""
+def _emit_rest_beats(
+    start_tick: int,
+    end_tick: int,
+    prefer_triplet: bool = False,
+    beat_grid_ticks: int = PPQ,
+) -> list[ScoreBeat]:
+    """Emit explicit rest beats covering `[start_tick, end_tick)` cleanly (4/4, 3/4, 6/8 compatible)."""
     beats: list[ScoreBeat] = []
     cursor = start_tick
-    # Split rests at quarter-note boundaries first if not a clean multi-beat span
     total = end_tick - start_tick
     if total <= 0:
         return beats
 
-    if total in _DURATION_LOOKUP and (start_tick % PPQ == 0 or total < PPQ):
+    grid = max(1, int(beat_grid_ticks))
+    if total in _DURATION_LOOKUP and (start_tick % grid == 0 or start_tick % PPQ == 0 or total < PPQ):
         dotted, tuplet = _DURATION_LOOKUP[total]
         return [
             ScoreBeat(
@@ -238,12 +298,14 @@ def _emit_rest_beats(start_tick: int, end_tick: int, prefer_triplet: bool = Fals
 
     while cursor < end_tick:
         next_beat = ((cursor // PPQ) + 1) * PPQ
-        if cursor % PPQ == 0:
-            # Consume as much full-beat span as fits cleanly
+        if cursor % grid == 0:
+            span = end_tick - cursor
+        elif cursor % PPQ == 0:
             span = end_tick - cursor
         else:
             span = min(end_tick, next_beat) - cursor
-        for dur, dotted, tuplet in _decompose_duration(span, prefer_triplet=prefer_triplet or (span % 160 == 0 and span % 240 != 0)):
+        use_triplet = prefer_triplet or (span % 160 == 0 and span % 240 != 0)
+        for dur, dotted, tuplet in _decompose_duration(span, prefer_triplet=use_triplet):
             beats.append(
                 ScoreBeat(
                     beat_id=new_id("beat"),
@@ -259,6 +321,84 @@ def _emit_rest_beats(start_tick: int, end_tick: int, prefer_triplet: bool = Fals
     return beats
 
 
+def _select_beat_grids(
+    clusters: Sequence[_NoteCluster],
+    raw_onsets: Sequence[int],
+    ppq: int,
+    sixteenth_sec: float,
+) -> dict[int, tuple[int, bool]]:
+    """Choose per-beat grid step (`240`, `320`, or high-density `120`/`160`) and triplet flag."""
+    by_beat: dict[int, list[int]] = {}
+    for idx, t_on in enumerate(raw_onsets):
+        beat_idx = t_on // ppq
+        by_beat.setdefault(beat_idx, []).append(idx)
+
+    beat_grids: dict[int, tuple[int, bool]] = {}
+    for beat_idx, indices in by_beat.items():
+        beat_start = beat_idx * ppq
+        step = 240
+        is_triplet = False
+
+        if len(indices) >= 2:
+            n_cl = len(indices)
+            err_240 = sum(abs(raw_onsets[i] - _snap_to_step(raw_onsets[i], beat_start, 240)) for i in indices) / n_cl
+            err_320 = sum(abs(raw_onsets[i] - _snap_to_step(raw_onsets[i], beat_start, 320)) for i in indices) / n_cl
+            has_inner_320 = any(
+                (_snap_to_step(raw_onsets[i], beat_start, 320) - beat_start) in (320, 640)
+                for i in indices
+            )
+
+            # High-density solo/legato/tapping check for unlocking 32nd (120) or 16th-triplet (160)
+            onsets_sec = sorted(clusters[i].onset_sec for i in indices)
+            min_ioi = min(onsets_sec[k + 1] - onsets_sec[k] for k in range(n_cl - 1))
+            mean_conf = sum(max(e.confidence for e in clusters[i].events) for i in indices) / n_cl
+            high_density = (n_cl >= 4) or (
+                n_cl >= 3 and min_ioi <= 0.65 * sixteenth_sec and mean_conf >= 0.60
+            )
+
+            if high_density:
+                err_120 = sum(abs(raw_onsets[i] - _snap_to_step(raw_onsets[i], beat_start, 120)) for i in indices) / n_cl
+                err_160 = sum(abs(raw_onsets[i] - _snap_to_step(raw_onsets[i], beat_start, 160)) for i in indices) / n_cl
+
+                has_inner_120 = any(
+                    (_snap_to_step(raw_onsets[i], beat_start, 120) - beat_start) % 240 != 0
+                    for i in indices
+                )
+                has_inner_160 = any(
+                    (_snap_to_step(raw_onsets[i], beat_start, 160) - beat_start) % 320 != 0
+                    for i in indices
+                )
+                has_non_binary_160 = any(
+                    (_snap_to_step(raw_onsets[i], beat_start, 160) - beat_start) % 240 != 0
+                    for i in indices
+                )
+
+                if (
+                    has_inner_160
+                    and has_non_binary_160
+                    and (err_160 + 20.0 <= err_240)
+                    and (err_160 + 10.0 < err_120)
+                    and (err_160 + 15.0 < err_320)
+                ):
+                    step = 160
+                    is_triplet = True
+                elif (
+                    has_inner_120
+                    and (err_120 + 20.0 <= err_240)
+                    and not (has_inner_320 and err_320 + 10.0 <= err_120)
+                ):
+                    step = 120
+                    is_triplet = False
+
+            if step == 240 and has_inner_320 and (err_320 + 22.0 < err_240):
+                step = 320
+                is_triplet = True
+
+        beat_grids[beat_idx] = (step, is_triplet)
+
+    return beat_grids
+
+
 def quantize_raw_notes(
     raw_notes: Sequence[RawNoteEvent],
     beat_anchors: Sequence[BeatAnchor],
@@ -272,11 +412,13 @@ def quantize_raw_notes(
     *,
     apply_theory_priors: bool = True,
     high_conf_threshold: float = 0.55,
+    note_timbre_out: dict[str, float] | None = None,
 ) -> GuitarScore:
-    """Stage 5: Quantize RawNoteEvents onto BeatAnchor grid with soft theory priors, 16th/triplet selection, ties, and rests."""
+    """Stage 5: Quantize RawNoteEvents onto BeatAnchor grid with adaptive 16th/triplet/32nd selection, ties, and rests."""
     active_setup = setup.model_copy(deep=True) if setup is not None else InstrumentSetup()
     numerator, denominator = int(time_signature[0]), int(time_signature[1])
     measure_ticks = max(ppq, int(round(numerator * (ppq * 4 / denominator))))
+    rest_beat_grid = 1440 if (numerator == 6 and denominator == 8) else ppq
 
     adj_anchors, eff_bpm = build_adjusted_beat_anchors(
         beat_anchors,
@@ -313,11 +455,15 @@ def quantize_raw_notes(
             high_conf_threshold=high_conf_threshold,
         )
 
-    # Tempo-adaptive strum window: up to 40ms at moderate tempos, tightened at fast
-    # tempos so rapid 16th-note runs are not collapsed into simultaneous chords.
+    # Tempo-adaptive strum window: up to 40ms for simultaneous chord strums, while
+    # preserving rapid high-confidence sequential melodic/tapping notes with IOI >= 35ms.
     sixteenth_sec = (60.0 / max(40.0, eff_bpm)) / 4.0
     strum_window_sec = min(0.040, max(0.022, 0.38 * sixteenth_sec))
-    clusters = _cluster_strums(filtered, window_sec=strum_window_sec)
+    clusters = _cluster_strums(
+        filtered,
+        window_sec=strum_window_sec,
+        seq_melodic_split_sec=min(0.035, strum_window_sec),
+    )
 
     # Convert cluster onsets/offsets to raw continuous ticks
     raw_onsets: list[int] = []
@@ -328,44 +474,30 @@ def quantize_raw_notes(
         raw_onsets.append(max(0, t_on))
         raw_offsets.append(max(t_on + 120, t_off))
 
-    # Group clusters by quarter-note beat index to decide 16th (240) vs 8th-triplet (320) grid per beat
-    by_beat: dict[int, list[int]] = {}
-    for idx, t_on in enumerate(raw_onsets):
-        beat_idx = t_on // ppq
-        by_beat.setdefault(beat_idx, []).append(idx)
-
-    triplet_beats: set[int] = set()
-    for beat_idx, indices in by_beat.items():
-        beat_start = beat_idx * ppq
-        # Only consider triplet subdivision if at least 2 notes fall in the beat
-        if len(indices) >= 2:
-            err_16 = sum(abs(raw_onsets[i] - _snap_to_step(raw_onsets[i], beat_start, 240)) for i in indices) / len(indices)
-            err_3 = sum(abs(raw_onsets[i] - _snap_to_step(raw_onsets[i], beat_start, 320)) for i in indices) / len(indices)
-            # Check that at least one note actually lands on a triplet off-beat (320 or 640)
-            has_inner_triplet = any(
-                (_snap_to_step(raw_onsets[i], beat_start, 320) - beat_start) in (320, 640)
-                for i in indices
-            )
-            if has_inner_triplet and (err_3 + 22.0 < err_16):
-                triplet_beats.add(beat_idx)
+    # Per-beat adaptive grid selection (16th=240, 8th-triplet=320, high-density 32nd=120 / 16th-triplet=160)
+    beat_grids = _select_beat_grids(clusters, raw_onsets, ppq=ppq, sixteenth_sec=sixteenth_sec)
 
     # Snap each cluster's start_tick & end_tick to its beat's selected grid
     for idx, cl in enumerate(clusters):
         beat_idx = raw_onsets[idx] // ppq
         beat_start = beat_idx * ppq
-        use_triplet = beat_idx in triplet_beats
-        step = 320 if use_triplet else 240
+        step, use_triplet = beat_grids.get(beat_idx, (240, False))
         snapped_on = _snap_to_step(raw_onsets[idx], beat_start, step)
         # If onset snapped forward onto the next beat, adopt that beat's subdivision
         eff_beat_idx = snapped_on // ppq
         if eff_beat_idx != beat_idx:
-            use_triplet = eff_beat_idx in triplet_beats
-            step = 320 if use_triplet else 240
+            step, use_triplet = beat_grids.get(eff_beat_idx, (240, False))
         off_beat_idx = raw_offsets[idx] // ppq
-        off_step = 320 if off_beat_idx in triplet_beats else 240
+        off_step, _ = beat_grids.get(off_beat_idx, (240, False))
         snapped_off = _snap_to_step(raw_offsets[idx], off_beat_idx * ppq, off_step)
         if snapped_off <= snapped_on:
             snapped_off = snapped_on + step
+
+        # Keep crisp percussive dead-notes concise instead of ringing over a long beat
+        all_dead = all(ArticulationKind.DEAD_NOTE in _extract_articulations(ev) for ev in cl.events)
+        if all_dead and (cl.offset_sec - cl.onset_sec) <= 0.15:
+            snapped_off = min(snapped_off, snapped_on + min(step, 240))
+
         cl.raw_onset_tick = raw_onsets[idx]
         cl.grid_step = step
         cl.start_tick = max(0, snapped_on)
@@ -374,14 +506,19 @@ def quantize_raw_notes(
 
     # Resolve collisions at identical start_tick:
     # - Truly simultaneous clusters merge into one chord beat.
-    # - Distinct sequentially picked notes (> strum_window_sec apart) prefer an adjacent
-    #   free grid slot so fast 16th-note runs and repeated alternate-picked notes are preserved.
+    # - Distinct sequentially picked notes prefer an adjacent free grid slot so fast
+    #   16th/32nd runs and repeated alternate-picked notes are preserved.
     ordered_clusters = sorted(clusters, key=lambda c: (c.start_tick, c.onset_sec))
     merged: list[_NoteCluster] = []
     for idx, cl in enumerate(ordered_clusters):
         if merged and merged[-1].start_tick == cl.start_tick:
             prev = merged[-1]
-            is_distinct_pick = (cl.onset_sec - prev.onset_sec) > strum_window_sec
+            distinct_thresh = (
+                min(strum_window_sec, 0.034)
+                if (cl.grid_step <= 160 or prev.grid_step <= 160)
+                else strum_window_sec
+            )
+            is_distinct_pick = (cl.onset_sec - prev.onset_sec) >= distinct_thresh
             if is_distinct_pick:
                 # Option 1: advance current cluster to next grid slot if open and reasonably close
                 next_raw_start = ordered_clusters[idx + 1].start_tick if idx + 1 < len(ordered_clusters) else None
@@ -412,13 +549,14 @@ def quantize_raw_notes(
             new_cl.start_tick = prev.start_tick
             new_cl.end_tick = max(prev.end_tick, cl.end_tick)
             new_cl.raw_onset_tick = min(prev.raw_onset_tick, cl.raw_onset_tick)
-            new_cl.grid_step = prev.grid_step
+            new_cl.grid_step = min(prev.grid_step, cl.grid_step)
             new_cl.is_triplet = prev.is_triplet or cl.is_triplet
             merged[-1] = new_cl
         else:
             merged.append(cl)
 
-    # Trim overlaps and bridge tiny spurious micro-rests between legato notes
+    # Trim overlaps and bridge tiny spurious micro-rests between legato notes,
+    # while strictly preserving dead_note, palm_mute, and staccato rests.
     for i in range(len(merged) - 1):
         cur = merged[i]
         nxt = merged[i + 1]
@@ -428,10 +566,21 @@ def quantize_raw_notes(
         elif cur.end_tick < nxt_start:
             gap_ticks = nxt_start - cur.end_tick
             cur_measure_end = ((cur.start_tick // measure_ticks) + 1) * measure_ticks
-            is_dead_note = any(ev.articulation_hint == "dead_note" for ev in cur.events)
-            if not is_dead_note and gap_ticks <= cur.grid_step and nxt_start <= cur_measure_end:
-                raw_gap_sec = nxt.onset_sec - cur.offset_sec
-                ioi_sec = max(1e-3, nxt.onset_sec - cur.onset_sec)
+            is_dead_or_pm = any(
+                (ArticulationKind.DEAD_NOTE in arts) or (ArticulationKind.PALM_MUTE in arts)
+                for ev in cur.events
+                for arts in (_extract_articulations(ev),)
+            )
+            raw_dur_sec = max(0.0, cur.offset_sec - cur.onset_sec)
+            raw_gap_sec = nxt.onset_sec - cur.offset_sec
+            ioi_sec = max(1e-3, nxt.onset_sec - cur.onset_sec)
+            is_staccato = (raw_dur_sec < 0.55 * ioi_sec) and (raw_gap_sec > 0.08)
+            if (
+                not is_dead_or_pm
+                and not is_staccato
+                and gap_ticks <= cur.grid_step
+                and nxt_start <= cur_measure_end
+            ):
                 if raw_gap_sec <= 0.12 or raw_gap_sec <= 0.35 * ioi_sec:
                     cur.end_tick = nxt_start
 
@@ -474,7 +623,7 @@ def quantize_raw_notes(
         cursor = m_start
         for seg_start, seg_end, cl, seg_tied in segs:
             if seg_start > cursor:
-                beats.extend(_emit_rest_beats(cursor, seg_start))
+                beats.extend(_emit_rest_beats(cursor, seg_start, beat_grid_ticks=rest_beat_grid))
                 cursor = seg_start
             elif seg_start < cursor:
                 seg_start = cursor
@@ -487,7 +636,12 @@ def quantize_raw_notes(
             for p_idx, (dur, dotted, tuplet) in enumerate(parts):
                 tied_flag = seg_tied or (p_idx > 0)
                 notes = [
-                    _initial_tab_note(ev, active_setup, tied_from_prev=tied_flag)
+                    _initial_tab_note(
+                        ev,
+                        active_setup,
+                        tied_from_prev=tied_flag,
+                        note_timbre_out=note_timbre_out,
+                    )
                     for ev in cl.events
                 ]
                 beats.append(
@@ -506,7 +660,7 @@ def quantize_raw_notes(
             cursor = part_cursor
 
         if cursor < m_end:
-            beats.extend(_emit_rest_beats(cursor, m_end))
+            beats.extend(_emit_rest_beats(cursor, m_end, beat_grid_ticks=rest_beat_grid))
 
         m_chords = [c for c in scaled_chords if m_start <= c.tick < m_end]
         measures.append(

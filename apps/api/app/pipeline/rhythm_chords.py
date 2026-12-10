@@ -39,6 +39,7 @@ CHORD_TEMPLATES: dict[str, tuple[tuple[int, float], ...]] = {
     "7": ((0, 1.00), (4, 0.80), (7, 0.80), (10, 0.72)),
     "m7": ((0, 1.00), (3, 0.80), (7, 0.80), (10, 0.72)),
     "maj7": ((0, 1.00), (4, 0.80), (7, 0.80), (11, 0.72)),
+    "sus2": ((0, 1.00), (2, 0.85), (7, 0.85)),
     "sus4": ((0, 1.00), (5, 0.85), (7, 0.85)),
     "add9": ((0, 1.00), (2, 0.68), (4, 0.82), (7, 0.85)),
     "dim": ((0, 1.00), (3, 0.85), (6, 0.85)),
@@ -48,10 +49,11 @@ CHORD_TEMPLATES: dict[str, tuple[tuple[int, float], ...]] = {
 _QUALITY_PRIOR: dict[str, float] = {
     "Maj": 0.045,
     "m": 0.045,
-    "5": 0.010,
+    "5": 0.012,
     "7": -0.010,
     "m7": -0.010,
     "maj7": -0.015,
+    "sus2": -0.015,
     "sus4": -0.015,
     "add9": -0.020,
     "dim": -0.025,
@@ -304,7 +306,10 @@ def _beats_to_anchors(
     backfilling bogus beats into silence) and real pickup anacrusis bars.
     """
     beat_sec = 60.0 / max(40.0, min(240.0, bpm))
-    beats_per_bar = max(1, int(time_signature[0]))
+    numerator = max(1, int(time_signature[0]))
+    denominator = max(1, int(time_signature[1]))
+    measure_ticks = max(ppq, int(round(numerator * (ppq * 4 / denominator))))
+    beats_per_bar = max(1, measure_ticks // ppq)
     pre_attack_margin = min(0.085, 0.20 * beat_sec)
 
     clean = sorted({float(t) for t in beat_times_sec if 0.0 <= t <= duration_sec + 0.05})
@@ -395,6 +400,174 @@ def _beats_to_anchors(
     return anchors
 
 
+def _is_compound_subdivision(
+    beats: np.ndarray,
+    mono: np.ndarray | None,
+    sr: int,
+    *,
+    min_ratio: float = 1.25,
+) -> bool:
+    """Compare triplet (compound) vs duple (straight 8th) onset energy inside beats."""
+    if mono is None or mono.size < 2048 or sr <= 0 or beats.size < 4:
+        return False
+
+    times, flux = onset_strength_envelope(mono, sr, n_fft=2048, hop_length=512)
+    if times.size < 8 or float(np.max(flux)) <= 1e-6:
+        return False
+
+    duple_vals: list[float] = []
+    triplet_vals: list[float] = []
+    for i in range(len(beats) - 1):
+        b0 = float(beats[i])
+        b1 = float(beats[i + 1])
+        dt = b1 - b0
+        if not (0.20 <= dt <= 1.50):
+            continue
+        win = max(0.025, 0.065 * dt)
+
+        d_mask = (times >= b0 + 0.5 * dt - win) & (times <= b0 + 0.5 * dt + win)
+        t1_mask = (times >= b0 + (dt / 3.0) - win) & (times <= b0 + (dt / 3.0) + win)
+        t2_mask = (times >= b0 + (2.0 * dt / 3.0) - win) & (times <= b0 + (2.0 * dt / 3.0) + win)
+
+        d_e = float(np.max(flux[d_mask])) if np.any(d_mask) else 0.0
+        t1_e = float(np.max(flux[t1_mask])) if np.any(t1_mask) else 0.0
+        t2_e = float(np.max(flux[t2_mask])) if np.any(t2_mask) else 0.0
+        duple_vals.append(d_e)
+        triplet_vals.append(0.5 * (t1_e + t2_e))
+
+    if len(duple_vals) < 3:
+        return False
+
+    mean_duple = float(np.mean(duple_vals))
+    mean_triplet = float(np.mean(triplet_vals))
+    return mean_triplet > 0.08 and mean_triplet > min_ratio * max(mean_duple, 1e-4)
+
+
+def _beat_accent_strengths(
+    beats: np.ndarray,
+    mono: np.ndarray,
+    sr: int,
+) -> np.ndarray:
+    """Compute per-beat accent strength combining onset flux and beat-window RMS."""
+    times, flux = onset_strength_envelope(mono, sr, n_fft=2048, hop_length=512)
+    n_beats = beats.size
+    if n_beats == 0:
+        return np.zeros(0, dtype=np.float64)
+
+    median_ibi = float(np.median(np.diff(beats))) if n_beats >= 2 else 0.5
+    rms_win = max(0.04, min(0.18, 0.45 * median_ibi))
+    flux_scores = np.zeros(n_beats, dtype=np.float64)
+    rms_scores = np.zeros(n_beats, dtype=np.float64)
+    n_samples = mono.size
+
+    for i, bt in enumerate(beats):
+        t = float(bt)
+        mask = (times >= t - 0.045) & (times <= t + 0.045)
+        if np.any(mask):
+            flux_scores[i] = float(np.max(flux[mask]))
+        s0 = max(0, int(round(t * sr)))
+        s1 = min(n_samples, int(round((t + rms_win) * sr)))
+        if s1 > s0:
+            seg = mono[s0:s1]
+            rms_scores[i] = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
+
+    f_max = float(np.max(flux_scores))
+    r_max = float(np.max(rms_scores))
+    if f_max > 1e-8:
+        flux_scores /= f_max
+    if r_max > 1e-8:
+        rms_scores /= r_max
+    return 0.55 * flux_scores + 0.45 * rms_scores
+
+
+def _detect_time_signature(
+    beats: Sequence[float] | np.ndarray,
+    downbeats: Sequence[float] | np.ndarray | None,
+    mono: np.ndarray | None,
+    sr: int,
+) -> tuple[int, int]:
+    """Universal conservative meter detector returning (4, 4), (3, 4), or (6, 8)."""
+    beats_arr = np.asarray(beats, dtype=np.float64)
+    if beats_arr.size < 4:
+        return (4, 4)
+
+    median_ibi = float(np.median(np.diff(beats_arr)))
+    pulse_bpm = 60.0 / max(1e-3, median_ibi)
+
+    # Precompute acoustic beat-level accent autocorrelation (lag 3 vs lag 4) when audio is available
+    r3 = 0.0
+    r4 = 0.0
+    accents: np.ndarray | None = None
+    if beats_arr.size >= 8 and mono is not None and mono.size >= 2048 and sr > 0:
+        accents = _beat_accent_strengths(beats_arr, mono, sr)
+        if accents.size >= 8 and float(np.std(accents)) > 1e-5:
+            centered = accents - float(np.mean(accents))
+
+            def _norm_ac(lag: int) -> float:
+                if centered.size <= lag + 1:
+                    return 0.0
+                x0 = centered[:-lag]
+                x1 = centered[lag:]
+                denom = float(np.linalg.norm(x0) * np.linalg.norm(x1))
+                if denom <= 1e-12:
+                    return 0.0
+                return float(np.dot(x0, x1) / denom)
+
+            r3 = _norm_ac(3)
+            r4 = _norm_ac(4)
+
+    def _classify_triple() -> tuple[int, int]:
+        if _is_compound_subdivision(beats_arr, mono, sr) or pulse_bpm >= 145.0:
+            return (6, 8)
+        return (3, 4)
+
+    db_arr = np.asarray(downbeats, dtype=np.float64) if downbeats is not None else np.zeros(0, dtype=np.float64)
+
+    # Path 1: Neural downbeats available (>= 3 downbeats -> >= 2 complete bars)
+    if db_arr.size >= 3:
+        db_indices = [int(np.argmin(np.abs(beats_arr - db))) for db in db_arr]
+        bar_counts = [int(d) for d in np.diff(db_indices) if d > 0]
+        if bar_counts:
+            vals, freqs = np.unique(np.asarray(bar_counts, dtype=np.int32), return_counts=True)
+            best_i = int(np.argmax(freqs))
+            mode_bpb = int(vals[best_i])
+            mode_ratio = float(freqs[best_i]) / float(len(bar_counts))
+
+            if mode_bpb == 3 and mode_ratio >= 0.60:
+                return _classify_triple()
+
+            if mode_bpb == 6 and mode_ratio >= 0.60:
+                if _is_compound_subdivision(beats_arr, mono, sr):
+                    return (6, 8)
+                # Check classic 6/8 compound accent pattern (beat 1 & beat 4 stronger than 2,3,5,6)
+                if accents is not None and accents.size >= 6:
+                    strong_vals: list[float] = []
+                    weak_vals: list[float] = []
+                    for idx0, idx1 in zip(db_indices[:-1], db_indices[1:]):
+                        if idx1 - idx0 == 6 and idx0 + 5 < accents.size:
+                            strong_vals.append(float(accents[idx0 + 3]))
+                            weak_vals.extend(float(accents[idx0 + k]) for k in (1, 2, 4, 5))
+                    if strong_vals and weak_vals and float(np.mean(strong_vals)) > 1.12 * float(np.mean(weak_vals)):
+                        return (6, 8)
+                return (6, 8)
+
+            if mode_bpb == 2 and mode_ratio >= 0.60:
+                if _is_compound_subdivision(beats_arr, mono, sr, min_ratio=1.35):
+                    return (6, 8)
+
+            # Trust consistent 4-beat neural downbeats unless acoustic lag-3 overwhelmingly contradicts lag-4
+            if mode_bpb == 4 and mode_ratio >= 0.60:
+                if not (r3 > 0.45 and r4 < 0.05):
+                    return (4, 4)
+            # If downbeats are inconsistent (mode_ratio < 0.60), fall through to acoustic autocorrelation!
+
+    # Path 2: Acoustic beat-level accent autocorrelation (fallback when downbeats are missing/sparse/inconsistent)
+    if r3 > 0.20 and r3 > 1.22 * max(r4, 0.05):
+        return _classify_triple()
+
+    return (4, 4)
+
+
 def _track_beats_beat_this(
     audio_path: Path,
     duration_sec: float,
@@ -402,8 +575,8 @@ def _track_beats_beat_this(
     *,
     mono: np.ndarray | None = None,
     sr: int = TARGET_SAMPLE_RATE,
-    time_signature: tuple[int, int] = (4, 4),
-) -> tuple[float, list[BeatAnchor], str]:
+    time_signature: tuple[int, int] | None = None,
+) -> tuple[float, list[BeatAnchor], tuple[int, int], str]:
     import torch
     from beat_this.inference import File2Beats
 
@@ -419,8 +592,10 @@ def _track_beats_beat_this(
     bpm = float(np.clip(60.0 / max(1e-3, median_ibi), 45.0, 220.0))
     beat_sec = 60.0 / bpm
 
-    first_db: float | None = None
     db_arr = np.asarray(downbeats, dtype=np.float64)
+    eff_ts = time_signature if time_signature is not None else _detect_time_signature(beats_arr, db_arr, mono, sr)
+
+    first_db: float | None = None
     if db_arr.size > 0:
         if mono is not None and mono.size > 0:
             first_active = _detect_first_musical_activity_sec(mono, sr)
@@ -439,9 +614,9 @@ def _track_beats_beat_this(
         mono=mono,
         sr=sr,
         first_downbeat_sec=first_db,
-        time_signature=time_signature,
+        time_signature=eff_ts,
     )
-    return round(bpm, 2), anchors, device_str
+    return round(bpm, 2), anchors, eff_ts, device_str
 
 
 def _track_beats_librosa(
@@ -449,8 +624,8 @@ def _track_beats_librosa(
     sr: int,
     duration_sec: float,
     *,
-    time_signature: tuple[int, int] = (4, 4),
-) -> tuple[float, list[BeatAnchor]]:
+    time_signature: tuple[int, int] | None = None,
+) -> tuple[float, list[BeatAnchor], tuple[int, int]]:
     import librosa
 
     tempo, beat_frames = librosa.beat.beat_track(y=mono, sr=sr, trim=False)
@@ -462,15 +637,16 @@ def _track_beats_librosa(
         median_ibi = float(np.median(np.diff(beat_times)))
         if 0.25 <= median_ibi <= 1.35:
             bpm_val = 60.0 / median_ibi
+    eff_ts = time_signature if time_signature is not None else _detect_time_signature(beat_times, None, mono, sr)
     anchors = _beats_to_anchors(
         beat_times,
         duration_sec,
         bpm_val,
         mono=mono,
         sr=sr,
-        time_signature=time_signature,
+        time_signature=eff_ts,
     )
-    return round(bpm_val, 2), anchors
+    return round(bpm_val, 2), anchors, eff_ts
 
 
 def _track_beats_dsp(
@@ -478,16 +654,17 @@ def _track_beats_dsp(
     sr: int,
     duration_sec: float,
     *,
-    time_signature: tuple[int, int] = (4, 4),
-) -> tuple[float, list[BeatAnchor]]:
+    time_signature: tuple[int, int] | None = None,
+) -> tuple[float, list[BeatAnchor], tuple[int, int]]:
     """Deterministic onset-autocorrelation beat tracker with phase alignment."""
     hop_length = 512
     times, flux = onset_strength_envelope(mono, sr, n_fft=2048, hop_length=hop_length)
     frame_rate = sr / float(hop_length)
+    default_ts = time_signature if time_signature is not None else (4, 4)
 
     if flux.size < 16 or float(np.max(flux)) <= 1e-6:
         bpm = 120.0
-        return bpm, _beats_to_anchors(np.array([]), duration_sec, bpm, time_signature=time_signature)
+        return bpm, _beats_to_anchors(np.array([]), duration_sec, bpm, time_signature=default_ts), default_ts
 
     # Centered autocorrelation over BPM range [65, 185]
     centered = flux - float(np.mean(flux))
@@ -497,7 +674,7 @@ def _track_beats_dsp(
 
     if max_lag <= min_lag:
         bpm = 120.0
-        return bpm, _beats_to_anchors(np.array([]), duration_sec, bpm, time_signature=time_signature)
+        return bpm, _beats_to_anchors(np.array([]), duration_sec, bpm, time_signature=default_ts), default_ts
 
     lags = np.arange(min_lag, max_lag + 1)
     bpms = 60.0 * frame_rate / lags
@@ -540,15 +717,16 @@ def _track_beats_dsp(
         best_phase = 0.0
 
     beat_times = np.arange(best_phase, duration_sec + beat_sec, beat_sec)
+    eff_ts = time_signature if time_signature is not None else _detect_time_signature(beat_times, None, mono, sr)
     anchors = _beats_to_anchors(
         beat_times,
         duration_sec,
         bpm,
         mono=mono,
         sr=sr,
-        time_signature=time_signature,
+        time_signature=eff_ts,
     )
-    return round(bpm, 2), anchors
+    return round(bpm, 2), anchors, eff_ts
 
 
 def _compute_harmonic_chroma(mono: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -596,22 +774,84 @@ def _compute_harmonic_chroma(mono: np.ndarray, sr: int) -> tuple[np.ndarray, np.
     return times.astype(np.float64), chroma, bass_chroma
 
 
-def recognize_chords(
-    mono: np.ndarray,
+def _compute_bass_f0_chroma(
+    bass_mono: np.ndarray,
     sr: int,
     beat_anchors: Sequence[BeatAnchor],
-    time_signature: tuple[int, int] = (4, 4),
-) -> list[ChordSymbol]:
-    """Beat-synchronous chroma chord recognition with Viterbi transition smoothing."""
-    if len(beat_anchors) < 2 or mono.size < 1024:
-        return []
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute beat-synchronous low-register F0 pitch-class histogram (32..175 Hz)."""
+    n_beats = max(0, len(beat_anchors) - 1)
+    pc_hist = np.zeros((n_beats, 12), dtype=np.float64)
+    beat_energy = np.zeros(n_beats, dtype=np.float64)
+    if n_beats == 0 or bass_mono.size < 256 or sr <= 0:
+        return pc_hist, beat_energy
 
-    times, chroma, bass_chroma = _compute_harmonic_chroma(mono, sr)
-    n_beats = len(beat_anchors) - 1
+    # High-res FFT (~1.35 Hz/bin at 22.05kHz with 16384 or 44.1kHz with 32768)
+    nfft = 32768 if sr >= 32000 else 16384
+    nperseg = min(4096 if sr >= 32000 else 2048, max(256, bass_mono.size))
+    hop = max(256, min(nperseg - 1, int(round(0.025 * sr))))
+    freqs, times, zxx = signal.stft(
+        bass_mono.astype(np.float32),
+        fs=sr,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=max(0, nperseg - hop),
+        nfft=max(nfft, nperseg),
+        padded=True,
+        boundary="zeros",
+    )
+    mag = np.abs(zxx).astype(np.float64)  # (F, T)
+    if mag.size == 0 or freqs.size < 4:
+        return pc_hist, beat_energy
 
-    # Aggregate chroma per beat
+    # Precompute bin slices for MIDI 24 (C1=32.7Hz) .. 53 (F3=174.6Hz) + 2nd/3rd harmonics
+    midi_bins: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+    for midi in range(24, 54):
+        f0 = 440.0 * (2.0 ** ((midi - 69) / 12.0))
+        if f0 < 32.0 or f0 > 175.0:
+            continue
+        b0 = np.where((freqs >= f0 * 0.972) & (freqs <= f0 * 1.028))[0]
+        if b0.size == 0:
+            continue
+        b1 = np.where((freqs >= 2.0 * f0 * 0.975) & (freqs <= 2.0 * f0 * 1.025))[0]
+        b2 = np.where((freqs >= 3.0 * f0 * 0.975) & (freqs <= 3.0 * f0 * 1.025))[0]
+        midi_bins.append((midi % 12, b0, b1, b2))
+
+    for b in range(n_beats):
+        t0 = beat_anchors[b].time_ms / 1000.0
+        t1 = beat_anchors[b + 1].time_ms / 1000.0
+        mask = (times >= t0) & (times < max(t1, t0 + 0.05))
+        if np.any(mask):
+            spec = np.mean(mag[:, mask], axis=1)
+        else:
+            nearest = int(np.argmin(np.abs(times - t0)))
+            spec = mag[:, nearest]
+
+        pc_scores = np.zeros(12, dtype=np.float64)
+        for pc, b0, b1, b2 in midi_bins:
+            m0 = float(np.max(spec[b0]))
+            m1 = float(np.max(spec[b1])) if b1.size else 0.0
+            m2 = float(np.max(spec[b2])) if b2.size else 0.0
+            # Fundamental prominence reinforced by coherent 2nd/3rd harmonics
+            score = m0 * (1.0 + 0.40 * m1 + 0.15 * m2)
+            if score > pc_scores[pc]:
+                pc_scores[pc] = score
+
+        beat_energy[b] = float(np.sum(pc_scores))
+        norm = float(np.linalg.norm(pc_scores))
+        if norm > 1e-8:
+            pc_hist[b] = pc_scores / norm
+
+    return pc_hist, beat_energy
+
+
+def _aggregate_chroma_by_beat(
+    times: np.ndarray,
+    chroma: np.ndarray,
+    beat_anchors: Sequence[BeatAnchor],
+) -> tuple[np.ndarray, np.ndarray]:
+    n_beats = max(0, len(beat_anchors) - 1)
     beat_chroma = np.zeros((n_beats, 12), dtype=np.float64)
-    beat_bass = np.zeros((n_beats, 12), dtype=np.float64)
     beat_energy = np.zeros(n_beats, dtype=np.float64)
     for b in range(n_beats):
         t0 = beat_anchors[b].time_ms / 1000.0
@@ -619,18 +859,62 @@ def recognize_chords(
         mask = (times >= t0) & (times < max(t1, t0 + 0.05))
         if np.any(mask):
             c = np.mean(chroma[:, mask], axis=1)
-            bc = np.mean(bass_chroma[:, mask], axis=1)
         else:
             nearest = int(np.argmin(np.abs(times - t0)))
             c = chroma[:, nearest]
-            bc = bass_chroma[:, nearest]
         beat_energy[b] = float(np.sum(c))
         c_norm = float(np.linalg.norm(c))
-        bc_norm = float(np.linalg.norm(bc))
         if c_norm > 1e-8:
             beat_chroma[b] = c / c_norm
-        if bc_norm > 1e-8:
-            beat_bass[b] = bc / bc_norm
+    return beat_chroma, beat_energy
+
+
+def recognize_chords(
+    mono: np.ndarray,
+    sr: int,
+    beat_anchors: Sequence[BeatAnchor],
+    time_signature: tuple[int, int] = (4, 4),
+    *,
+    guitar_mono: np.ndarray | None = None,
+    bass_mono: np.ndarray | None = None,
+    bass_sr: int | None = None,
+) -> list[ChordSymbol]:
+    """Beat-synchronous joint Bass-F0 + Guitar/Mix Chroma chord recognition with Viterbi smoothing."""
+    if len(beat_anchors) < 2 or mono.size < 1024:
+        return []
+
+    times, chroma, bass_chroma = _compute_harmonic_chroma(mono, sr)
+    n_beats = len(beat_anchors) - 1
+
+    beat_chroma, beat_energy = _aggregate_chroma_by_beat(times, chroma, beat_anchors)
+    beat_bass, _ = _aggregate_chroma_by_beat(times, bass_chroma, beat_anchors)
+
+    # Blend isolated guitar harmonic chroma (0.55) with full_mix chroma (0.45) when available
+    if guitar_mono is not None and guitar_mono.size >= 1024:
+        g_times, g_chroma, _ = _compute_harmonic_chroma(guitar_mono, sr)
+        g_beat_chroma, g_beat_energy = _aggregate_chroma_by_beat(g_times, g_chroma, beat_anchors)
+        g_max = float(np.max(g_beat_energy)) if g_beat_energy.size else 0.0
+        g_thresh = max(1e-7, 0.05 * g_max)
+        for b in range(n_beats):
+            if g_beat_energy[b] >= g_thresh:
+                blended = 0.55 * g_beat_chroma[b] + 0.45 * beat_chroma[b]
+                b_norm = float(np.linalg.norm(blended))
+                if b_norm > 1e-8:
+                    beat_chroma[b] = blended / b_norm
+            beat_energy[b] = max(beat_energy[b], g_beat_energy[b])
+
+    # Optional dedicated bass-stem F0 pitch-class prior (32..175 Hz)
+    bass_f0_chroma: np.ndarray | None = None
+    bass_f0_active = np.zeros(n_beats, dtype=bool)
+    if bass_mono is not None and bass_mono.size >= 1024:
+        bass_f0_chroma, bass_f0_energy = _compute_bass_f0_chroma(
+            bass_mono,
+            bass_sr if bass_sr is not None else sr,
+            beat_anchors,
+        )
+        bf_max = float(np.max(bass_f0_energy)) if bass_f0_energy.size else 0.0
+        if bf_max > 1e-7:
+            bass_f0_active = bass_f0_energy >= max(1e-7, 0.06 * bf_max)
 
     # Build 12 * len(CHORD_TEMPLATES) templates
     states: list[tuple[int, str]] = []
@@ -648,6 +932,7 @@ def recognize_chords(
 
     mat = np.stack(template_vecs, axis=0)  # (S, 12)
     prior_arr = np.array(priors, dtype=np.float64)
+    state_roots = np.array([r for r, _ in states], dtype=np.int32)
     n_states = len(states)
 
     max_energy = float(np.max(beat_energy)) if beat_energy.size else 0.0
@@ -656,16 +941,40 @@ def recognize_chords(
     if not np.any(active_beats):
         return []
 
-    # Emission score per beat: cosine similarity + bass root emphasis + quality prior.
+    # Emission score per beat: cosine similarity + bass root emphasis + quality prior + power-chord refinement.
     # Silent/low-energy beats receive neutral zero emissions so silence never biases Viterbi.
     emissions = np.zeros((n_beats, n_states), dtype=np.float64)
     for b in range(n_beats):
         if not active_beats[b]:
             continue
-        sim = mat @ beat_chroma[b]
-        # Bass root bonus
-        bass_bonus = np.array([0.14 * beat_bass[b, root] for root, _ in states], dtype=np.float64)
-        emissions[b] = sim + bass_bonus + prior_arr
+        c = beat_chroma[b]
+        sim = mat @ c
+        if bass_f0_chroma is not None and bass_f0_active[b]:
+            bass_bonus = 0.24 * bass_f0_chroma[b, state_roots] + 0.06 * beat_bass[b, state_roots]
+        else:
+            bass_bonus = 0.14 * beat_bass[b, state_roots]
+
+        # Power-chord ("5") refinement: favor "5" when root+5th are strong and 3rds are weak (<0.35 * root)
+        quality_adj = np.zeros(n_states, dtype=np.float64)
+        for s_idx, (root, quality) in enumerate(states):
+            root_e = float(c[root])
+            if root_e <= 0.22:
+                continue
+            fifth_e = float(c[(root + 7) % 12])
+            maj3_e = float(c[(root + 4) % 12])
+            min3_e = float(c[(root + 3) % 12])
+            third_e = max(maj3_e, min3_e)
+            if quality == "5":
+                if fifth_e >= 0.40 * root_e and third_e < 0.35 * root_e:
+                    quality_adj[s_idx] = 0.095
+            elif quality == "Maj":
+                if maj3_e < 0.25 * root_e and fifth_e >= 0.40 * root_e:
+                    quality_adj[s_idx] = -0.045
+            elif quality == "m":
+                if min3_e < 0.25 * root_e and fifth_e >= 0.40 * root_e:
+                    quality_adj[s_idx] = -0.045
+
+        emissions[b] = sim + bass_bonus + prior_arr + quality_adj
 
     # Viterbi smoothing across beats; chord changes are cheaper on bar downbeats
     # (computed from actual musical tick, not array index, so pickup bars align cleanly).
@@ -738,9 +1047,11 @@ def analyze_rhythm_and_chords(
     audio_path: Path | str,
     prefer_gpu: bool = True,
     allow_beat_this: bool = True,
-    time_signature: tuple[int, int] = (4, 4),
+    time_signature: tuple[int, int] | None = None,
+    guitar_wav_path: Path | str | None = None,
+    bass_wav_path: Path | str | None = None,
 ) -> RhythmChordsResult:
-    """Stage 3: Beat/downbeat tracking + BeatAnchor generation + beat-synchronous chord recognition."""
+    """Stage 3: Beat/downbeat/meter tracking + BeatAnchor generation + joint harmony recognition."""
     path = Path(audio_path)
     mono, sr = load_audio(path, target_sr=TARGET_SAMPLE_RATE, mono=True)
     duration_sec = float(len(mono) / sr) if len(mono) else 0.0
@@ -748,12 +1059,13 @@ def analyze_rhythm_and_chords(
 
     bpm: float | None = None
     beat_anchors: list[BeatAnchor] = []
+    detected_ts: tuple[int, int] = time_signature if time_signature is not None else (4, 4)
     engine = "dsp_onset_autocorr"
     device_used = "cpu"
 
     if allow_beat_this and importlib.util.find_spec("beat_this") is not None and importlib.util.find_spec("torch") is not None:
         try:
-            bpm, beat_anchors, device_used = _track_beats_beat_this(
+            bpm, beat_anchors, detected_ts, device_used = _track_beats_beat_this(
                 path,
                 duration_sec,
                 prefer_gpu=prefer_gpu,
@@ -767,7 +1079,7 @@ def analyze_rhythm_and_chords(
 
     if bpm is None and importlib.util.find_spec("librosa") is not None:
         try:
-            bpm, beat_anchors = _track_beats_librosa(
+            bpm, beat_anchors, detected_ts = _track_beats_librosa(
                 mono,
                 sr,
                 duration_sec,
@@ -779,7 +1091,7 @@ def analyze_rhythm_and_chords(
             warnings.append(f"librosa beat tracker failed ({exc}); falling back to DSP beat tracker.")
 
     if bpm is None:
-        bpm, beat_anchors = _track_beats_dsp(
+        bpm, beat_anchors, detected_ts = _track_beats_dsp(
             mono,
             sr,
             duration_sec,
@@ -788,10 +1100,37 @@ def analyze_rhythm_and_chords(
         engine = "dsp_onset_autocorr"
         device_used = "cpu"
 
-    chords = recognize_chords(mono, sr, beat_anchors, time_signature=time_signature)
+    guitar_mono: np.ndarray | None = None
+    if guitar_wav_path is not None:
+        g_path = Path(guitar_wav_path)
+        if g_path.is_file():
+            try:
+                guitar_mono, _ = load_audio(g_path, target_sr=sr, mono=True)
+            except Exception as exc:
+                warnings.append(f"Could not load guitar stem for chord recognition ({exc}).")
+
+    bass_mono: np.ndarray | None = None
+    bass_sr: int | None = None
+    if bass_wav_path is not None:
+        b_path = Path(bass_wav_path)
+        if b_path.is_file():
+            try:
+                bass_mono, bass_sr = load_audio(b_path, target_sr=None, mono=True)
+            except Exception as exc:
+                warnings.append(f"Could not load bass stem for chord recognition ({exc}).")
+
+    chords = recognize_chords(
+        mono,
+        sr,
+        beat_anchors,
+        time_signature=detected_ts,
+        guitar_mono=guitar_mono,
+        bass_mono=bass_mono,
+        bass_sr=bass_sr,
+    )
     return RhythmChordsResult(
         bpm=bpm,
-        time_signature=time_signature,
+        time_signature=detected_ts,
         beat_anchors=beat_anchors,
         chords=chords,
         beat_engine=engine,

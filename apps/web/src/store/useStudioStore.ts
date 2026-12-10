@@ -15,6 +15,7 @@ import type {
   ProjectSummary,
   SaveToCorpusResponse,
   ScorePatchPayload,
+  SlideType,
   TabNote,
 } from '../types/api';
 
@@ -56,6 +57,7 @@ interface StudioStoreState {
   sheetTheme: SheetTheme;
   showChords: boolean;
   showVideoPiP: boolean;
+  showDualTracks: boolean;
 
   // Selection, loop & undo/redo
   selectedNote: SelectedNoteRef | null;
@@ -85,6 +87,8 @@ interface StudioStoreState {
   setSheetTheme: (theme: SheetTheme) => void;
   setShowChords: (show: boolean) => void;
   setShowVideoPiP: (show: boolean) => void;
+  setShowDualTracks: (show: boolean) => void;
+  selectTrack: (trackId: string) => Promise<void>;
 
   // Selection & loop
   selectNote: (ref: SelectedNoteRef | null) => void;
@@ -99,6 +103,9 @@ interface StudioStoreState {
       fret?: number;
       pitch_midi?: number;
       articulations?: ArticulationKind[];
+      bend_semitones?: number | null;
+      bend_release?: boolean;
+      slide_type?: SlideType | null;
       delete?: boolean;
     }
   ) => Promise<void>;
@@ -138,6 +145,19 @@ function stopJobListeners(): void {
 
 function cloneScore(score: GuitarScore): GuitarScore {
   return JSON.parse(JSON.stringify(score)) as GuitarScore;
+}
+
+function syncActiveTrackScore(project: Project, score: GuitarScore): Project {
+  if (!project.tracks || !project.active_track_id) {
+    return { ...project, score };
+  }
+  return {
+    ...project,
+    score,
+    tracks: project.tracks.map((t) =>
+      t.track_id === project.active_track_id ? { ...t, score } : t
+    ),
+  };
 }
 
 export function findNoteInScore(
@@ -192,6 +212,15 @@ function applyOptimisticNotePatch(
         if (payload.articulations !== undefined) {
           note.articulations = [...payload.articulations];
         }
+        if (payload.bend_semitones !== undefined) {
+          note.bend_semitones = payload.bend_semitones;
+        }
+        if (payload.bend_release !== undefined) {
+          note.bend_release = payload.bend_release;
+        }
+        if (payload.slide_type !== undefined) {
+          note.slide_type = payload.slide_type;
+        }
         note.user_locked = true;
         return next;
       }
@@ -232,6 +261,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   sheetTheme: 'paper',
   showChords: true,
   showVideoPiP: true,
+  showDualTracks: false,
 
   selectedNote: null,
   loopStartMeasure: null,
@@ -290,6 +320,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       pastScores: [],
       futureScores: [],
       lastCorpusSave: null,
+      showDualTracks: false,
     });
 
     try {
@@ -513,6 +544,44 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
   setSheetTheme: (sheetTheme) => set({ sheetTheme }),
   setShowChords: (showChords) => set({ showChords }),
   setShowVideoPiP: (showVideoPiP) => set({ showVideoPiP }),
+  setShowDualTracks: (showDualTracks) => set({ showDualTracks }),
+
+  selectTrack: async (trackId: string) => {
+    const project = get().activeProject;
+    if (!project || !project.tracks) return;
+    const targetTrack = project.tracks.find((t) => t.track_id === trackId);
+    if (!targetTrack) return;
+    if (project.active_track_id === trackId) return;
+
+    const prevProject = project;
+    const nextScore = cloneScore(targetTrack.score);
+
+    syncPlayer.setScore(nextScore);
+    set({
+      activeProject: {
+        ...project,
+        active_track_id: trackId,
+        score: nextScore,
+      },
+      selectedNote: null,
+      pastScores: [],
+      futureScores: [],
+      isMutatingScore: true,
+    });
+
+    try {
+      const updated = await apiClient.patchScore(project.project_id, {
+        action: 'select_track',
+        track_id: trackId,
+      });
+      syncPlayer.setScore(updated.score);
+      set({ activeProject: updated, isMutatingScore: false });
+    } catch (err) {
+      syncPlayer.setScore(prevProject.score);
+      set({ activeProject: prevProject, isMutatingScore: false });
+      get().showToast('error', err instanceof Error ? err.message : 'トラックの切替に失敗しました');
+    }
+  },
 
   selectNote: (selectedNote) => set({ selectedNote }),
 
@@ -540,12 +609,15 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       action: 'update_note',
       note_id: noteId,
       ...patch,
+      ...(project.active_track_id ? { track_id: project.active_track_id } : {}),
     };
 
     const optimisticScore = applyOptimisticNotePatch(project.score, payload);
     syncPlayer.setScore(optimisticScore);
     set((state) => ({
-      activeProject: state.activeProject ? { ...state.activeProject, score: optimisticScore } : null,
+      activeProject: state.activeProject
+        ? syncActiveTrackScore(state.activeProject, optimisticScore)
+        : null,
       pastScores: [...state.pastScores.slice(-(MAX_UNDO_DEPTH - 1)), prevScore],
       futureScores: [],
       isMutatingScore: true,
@@ -559,7 +631,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     } catch (err) {
       syncPlayer.setScore(prevScore);
       set((state) => ({
-        activeProject: state.activeProject ? { ...state.activeProject, score: prevScore } : null,
+        activeProject: state.activeProject
+          ? syncActiveTrackScore(state.activeProject, prevScore)
+          : null,
         isMutatingScore: false,
       }));
       get().showToast('error', err instanceof Error ? err.message : '音符の更新に失敗しました');
@@ -574,12 +648,15 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       action: 'shift_string',
       note_id: noteId,
       ...opts,
+      ...(project.active_track_id ? { track_id: project.active_track_id } : {}),
     };
 
     const optimisticScore = applyOptimisticNotePatch(project.score, payload);
     syncPlayer.setScore(optimisticScore);
     set((state) => ({
-      activeProject: state.activeProject ? { ...state.activeProject, score: optimisticScore } : null,
+      activeProject: state.activeProject
+        ? syncActiveTrackScore(state.activeProject, optimisticScore)
+        : null,
       pastScores: [...state.pastScores.slice(-(MAX_UNDO_DEPTH - 1)), prevScore],
       futureScores: [],
       isMutatingScore: true,
@@ -592,7 +669,9 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
     } catch (err) {
       syncPlayer.setScore(prevScore);
       set((state) => ({
-        activeProject: state.activeProject ? { ...state.activeProject, score: prevScore } : null,
+        activeProject: state.activeProject
+          ? syncActiveTrackScore(state.activeProject, prevScore)
+          : null,
         isMutatingScore: false,
       }));
       get().showToast('error', err instanceof Error ? err.message : '異弦同音シフトに失敗しました');
@@ -659,7 +738,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
     syncPlayer.setScore(targetScore);
     set({
-      activeProject: { ...activeProject, score: targetScore },
+      activeProject: syncActiveTrackScore(activeProject, targetScore),
       pastScores: pastScores.slice(0, -1),
       futureScores: [currentSnapshot, ...futureScores].slice(0, MAX_UNDO_DEPTH),
       isMutatingScore: true,
@@ -669,6 +748,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       const updated = await apiClient.patchScore(activeProject.project_id, {
         action: 'replace_score',
         score: targetScore,
+        ...(activeProject.active_track_id ? { track_id: activeProject.active_track_id } : {}),
       });
       syncPlayer.setScore(updated.score);
       set({ activeProject: updated, isMutatingScore: false });
@@ -686,7 +766,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
 
     syncPlayer.setScore(targetScore);
     set({
-      activeProject: { ...activeProject, score: targetScore },
+      activeProject: syncActiveTrackScore(activeProject, targetScore),
       pastScores: [...pastScores, currentSnapshot].slice(-MAX_UNDO_DEPTH),
       futureScores: futureScores.slice(1),
       isMutatingScore: true,
@@ -696,6 +776,7 @@ export const useStudioStore = create<StudioStoreState>((set, get) => ({
       const updated = await apiClient.patchScore(activeProject.project_id, {
         action: 'replace_score',
         score: targetScore,
+        ...(activeProject.active_track_id ? { track_id: activeProject.active_track_id } : {}),
       });
       syncPlayer.setScore(updated.score);
       set({ activeProject: updated, isMutatingScore: false });

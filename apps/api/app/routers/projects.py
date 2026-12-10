@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from app.config import Settings
 from app.domain.ids import new_id, utc_now_iso
 from app.domain.models import (
+    ArticulationKind,
     BeatAnchor,
     ChordSymbol,
     GuitarScore,
@@ -22,7 +23,10 @@ from app.domain.models import (
     JobProgress,
     Project,
     ProjectStatus,
+    RawNoteEvent,
+    ScoreTrack,
     TabNote,
+    TrackRole,
 )
 from app.domain.tunings import (
     fret_for_pitch,
@@ -40,6 +44,7 @@ from app.routers.schemas import (
     RegridRhythmPatch,
     ReplaceScorePatch,
     ScorePatchRequest,
+    SelectTrackPatch,
     SetSetupPatch,
     ShiftStringPatch,
     UpdateNotePatch,
@@ -239,6 +244,19 @@ async def stream_project_events(project_id: str, request: Request) -> StreamingR
     )
 
 
+def _resolve_target_track(project: Project, track_id: str | None) -> ScoreTrack | None:
+    if not project.tracks:
+        if track_id is not None:
+            raise HTTPException(status_code=404, detail=f"Track not found: {track_id}")
+        return None
+    if track_id is not None:
+        for track in project.tracks:
+            if track.track_id == track_id:
+                return track
+        raise HTTPException(status_code=404, detail=f"Track not found: {track_id}")
+    return project.get_active_track()
+
+
 @router.patch("/projects/{project_id}/score", response_model=Project)
 def patch_project_score(
     project_id: str,
@@ -250,16 +268,44 @@ def patch_project_score(
     if project is None:
         raise HTTPException(status_code=404, detail=f"Project not found: {project_id}")
 
-    if isinstance(patch, UpdateNotePatch):
-        _apply_update_note(project.score, patch)
+    if isinstance(patch, SelectTrackPatch):
+        target = _resolve_target_track(project, patch.track_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Track not found: {patch.track_id}")
+        project.active_track_id = target.track_id
+        project.sync_active_score()
+    elif isinstance(patch, UpdateNotePatch):
+        target = _resolve_target_track(project, patch.track_id)
+        target_score = target.score if target is not None else project.score
+        _apply_update_note(target_score, patch)
+        project.sync_active_score()
     elif isinstance(patch, ShiftStringPatch):
-        project.score = _apply_shift_string(project.score, patch)
+        target = _resolve_target_track(project, patch.track_id)
+        if target is not None:
+            target.score = _apply_shift_string(target.score, patch)
+            project.sync_active_score()
+        else:
+            project.score = _apply_shift_string(project.score, patch)
     elif isinstance(patch, SetSetupPatch):
-        project.score = _apply_set_setup(project.score, patch)
+        if patch.track_id is not None:
+            _resolve_target_track(project, patch.track_id)
+        if project.tracks:
+            for track in project.tracks:
+                track.score = _apply_set_setup(track.score, patch)
+            project.sync_active_score()
+        else:
+            project.score = _apply_set_setup(project.score, patch)
     elif isinstance(patch, RegridRhythmPatch):
-        project.score = _apply_regrid_rhythm(project, patch, repo)
+        if patch.track_id is not None:
+            _resolve_target_track(project, patch.track_id)
+        _apply_regrid_rhythm(project, patch, repo)
     elif isinstance(patch, ReplaceScorePatch):
-        project.score = patch.score
+        target = _resolve_target_track(project, patch.track_id)
+        if target is not None:
+            target.score = patch.score
+            project.sync_active_score()
+        else:
+            project.score = patch.score
     else:  # pragma: no cover
         raise HTTPException(status_code=400, detail="Unsupported score patch action")
 
@@ -362,6 +408,20 @@ def _apply_update_note(score: GuitarScore, patch: UpdateNotePatch) -> None:
 
     if patch.articulations is not None:
         note.articulations = list(patch.articulations)
+        if ArticulationKind.BEND not in note.articulations:
+            if "bend_semitones" not in patch.model_fields_set:
+                note.bend_semitones = None
+            if "bend_release" not in patch.model_fields_set:
+                note.bend_release = False
+        if ArticulationKind.SLIDE not in note.articulations and "slide_type" not in patch.model_fields_set:
+            note.slide_type = None
+
+    if "bend_semitones" in patch.model_fields_set:
+        note.bend_semitones = patch.bend_semitones
+    if "bend_release" in patch.model_fields_set and patch.bend_release is not None:
+        note.bend_release = patch.bend_release
+    if "slide_type" in patch.model_fields_set:
+        note.slide_type = patch.slide_type
 
     note.user_locked = True
 
@@ -415,16 +475,16 @@ def _apply_regrid_rhythm(
     project: Project,
     patch: RegridRhythmPatch,
     repo: ProjectRepository,
-) -> GuitarScore:
+) -> None:
     from app.pipeline.fingering import solve_fingering
     from app.pipeline.quantizer import quantize_raw_notes
 
-    score = project.score
-    base_bpm = score.bpm
-    base_sig = score.time_signature
-    base_anchors = list(score.beat_anchors)
+    ref_score = project.score
+    base_bpm = ref_score.bpm
+    base_sig = ref_score.time_signature
+    base_anchors = list(ref_score.beat_anchors)
     base_chords: list[ChordSymbol] = []
-    for measure in score.measures:
+    for measure in ref_score.measures:
         base_chords.extend(measure.chords)
 
     # Prefer lossless original rhythm_base.json captured during Stage 3
@@ -440,17 +500,77 @@ def _apply_regrid_rhythm(
             base_chords = [ChordSymbol.model_validate(c) for c in saved.get("chords", [])]
         except Exception:
             pass
-    elif score.tempo_multiplier and score.tempo_multiplier != 1.0:
-        base_bpm = score.bpm / score.tempo_multiplier
+    elif ref_score.tempo_multiplier and ref_score.tempo_multiplier != 1.0:
+        base_bpm = ref_score.bpm / ref_score.tempo_multiplier
 
-    requantized = quantize_raw_notes(
-        raw_notes=project.raw_notes,
-        beat_anchors=base_anchors,
-        bpm=base_bpm,
-        chords=base_chords,
-        setup=score.setup,
-        time_signature=base_sig,
-        tempo_multiplier=patch.tempo_multiplier,
-        beat_offset=patch.beat_offset,
-    )
-    return solve_fingering(requantized, score.setup)
+    def _regrid_one(score: GuitarScore, raw_notes: list[RawNoteEvent]) -> GuitarScore:
+        locked_prev: list[tuple[int, TabNote]] = []
+        for m in score.measures:
+            for b in m.beats:
+                for n in b.notes:
+                    if n.user_locked:
+                        locked_prev.append((b.start_tick, n))
+
+        requantized = quantize_raw_notes(
+            raw_notes=raw_notes,
+            beat_anchors=base_anchors,
+            bpm=base_bpm,
+            chords=base_chords,
+            setup=score.setup,
+            time_signature=base_sig,
+            tempo_multiplier=patch.tempo_multiplier,
+            beat_offset=patch.beat_offset,
+        )
+        locked_map: dict[str, tuple[int, int]] = {}
+        if locked_prev:
+            used_old: set[int] = set()
+            for m in requantized.measures:
+                for b in m.beats:
+                    for n in b.notes:
+                        for idx, (old_tick, old_note) in enumerate(locked_prev):
+                            if idx in used_old or old_note.pitch_midi != n.pitch_midi:
+                                continue
+                            if abs(old_tick - b.start_tick) <= requantized.ppq:
+                                if (
+                                    fret_for_pitch(
+                                        score.setup.open_strings_midi,
+                                        old_note.string_number,
+                                        n.pitch_midi,
+                                        score.setup.capo_fret,
+                                    )
+                                    == old_note.fret
+                                ):
+                                    locked_map[n.note_id] = (old_note.string_number, old_note.fret)
+                                    n.user_locked = True
+                                    used_old.add(idx)
+                                    break
+        return solve_fingering(requantized, score.setup, locked_notes=locked_map)
+
+    if not project.tracks:
+        project.score = _regrid_one(project.score, list(project.raw_notes))
+        return
+
+    notes_by_role: dict[TrackRole, list[RawNoteEvent]] = {}
+    if len(project.tracks) > 1 and project.raw_notes:
+        try:
+            from app.pipeline.track_splitter import split_guitar_streams
+
+            split = split_guitar_streams(
+                project.raw_notes,
+                base_anchors,
+                bpm=base_bpm,
+                mix_classification=project.analysis.mix_classification or "band_mix",
+                time_signature=base_sig,
+            )
+            notes_by_role = {
+                TrackRole.MAIN: split.main_notes or list(project.raw_notes),
+                TrackRole.LEAD: split.lead_notes or list(project.raw_notes),
+                TrackRole.RHYTHM: split.rhythm_notes or list(project.raw_notes),
+            }
+        except ImportError:
+            pass
+
+    for track in project.tracks:
+        track_raw = notes_by_role.get(track.role, list(project.raw_notes))
+        track.score = _regrid_one(track.score, track_raw)
+    project.sync_active_score()

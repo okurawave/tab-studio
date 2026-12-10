@@ -46,6 +46,28 @@ def _build_corpus_json_files(project: Project, saved_at: str, included_media: li
         included_media
         + ["beat_map.json", "verified_score.json", "verified_score.gp5", "metadata.json"]
     )
+    tracks_meta = [
+        {
+            "track_id": track.track_id,
+            "role": str(track.role.value if hasattr(track.role, "value") else track.role),
+            "name": track.name,
+            "tuning_name": track.score.setup.tuning_name,
+            "capo_fret": track.score.setup.capo_fret,
+            "is_acoustic": track.score.setup.is_acoustic,
+            "measure_count": len(track.score.measures),
+            "note_count": sum(
+                len(beat.notes) for measure in track.score.measures for beat in measure.beats
+            ),
+            "locked_note_count": sum(
+                1
+                for measure in track.score.measures
+                for beat in measure.beats
+                for note in beat.notes
+                if note.user_locked
+            ),
+        }
+        for track in project.tracks
+    ]
     metadata = {
         "schema_version": "1.0",
         "project_id": project.project_id,
@@ -63,6 +85,9 @@ def _build_corpus_json_files(project: Project, saved_at: str, included_media: li
         "measure_count": len(score.measures),
         "total_note_count": total_notes,
         "locked_note_count": locked_notes,
+        "active_track_id": project.active_track_id,
+        "track_count": len(tracks_meta) if tracks_meta else 1,
+        "tracks": tracks_meta,
         "analysis": project.analysis.model_dump(mode="json"),
         "files": files_list,
     }

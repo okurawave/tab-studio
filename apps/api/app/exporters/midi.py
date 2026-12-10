@@ -6,21 +6,41 @@ import struct
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from app.domain.models import Project
+    from app.domain.models import GuitarScore, Project
 
 
 def export_midi(project: Project) -> bytes:
-    """Serialize `project.score` as a valid Format-1 Standard MIDI File (`MThd` + 2 `MTrk`)."""
-    score = project.score
-    ppq = int(score.ppq or 960)
-    tempo_track = _build_tempo_track(project)
-    guitar_track = _build_guitar_track(project)
-    header = b"MThd" + struct.pack(">IHHH", 6, 1, 2, ppq)
-    return header + tempo_track + guitar_track
+    """Serialize `project` as a valid Format-1 Standard MIDI File (`MThd` + Tempo + track `MTrk`s)."""
+    export_tracks = _collect_export_tracks(project)
+    ref_score = project.score if project.score.measures or not export_tracks else export_tracks[0][1]
+    ppq = int(ref_score.ppq or 960)
+    tempo_track = _build_tempo_track(project, ref_score)
+
+    track_chunks: list[bytes] = []
+    next_ch = 0
+    for track_name, t_score in export_tracks:
+        if next_ch == 9:  # Skip GM percussion channel 10 (0-based 9)
+            next_ch += 1
+        channel = next_ch % 16
+        track_chunks.append(_build_guitar_track(track_name, t_score, channel=channel))
+        next_ch += 1
+
+    header = b"MThd" + struct.pack(">IHHH", 6, 1, 1 + len(track_chunks), ppq)
+    return header + tempo_track + b"".join(track_chunks)
 
 
-def _build_tempo_track(project: Project) -> bytes:
-    score = project.score
+def _collect_export_tracks(project: Project) -> list[tuple[str, GuitarScore]]:
+    if project.tracks:
+        return [
+            (track.name or f"Guitar {idx + 1}", track.score)
+            for idx, track in enumerate(project.tracks)
+        ]
+    setup = project.score.setup
+    track_name = f"Guitar ({setup.tuning_name})" if setup.tuning_name else "Guitar"
+    return [(track_name, project.score)]
+
+
+def _build_tempo_track(project: Project, score: GuitarScore) -> bytes:
     default_bpm = float(score.bpm or 120.0)
     default_sig = (
         int(score.time_signature[0]) if score.time_signature else 4,
@@ -64,15 +84,20 @@ def _build_tempo_track(project: Project) -> bytes:
     return _track_chunk(payload)
 
 
-def _build_guitar_track(project: Project) -> bytes:
-    score = project.score
+def _pitch_wheel_bytes(channel: int, value_14bit: int) -> bytes:
+    clamped = max(0, min(16383, int(value_14bit)))
+    lsb = clamped & 0x7F
+    msb = (clamped >> 7) & 0x7F
+    return bytes((0xE0 | (channel & 0x0F), lsb, msb))
+
+
+def _build_guitar_track(track_name: str, score: GuitarScore, *, channel: int = 0) -> bytes:
     setup = score.setup
-    channel = 0
     program = 25 if setup.is_acoustic else 27
-    track_name = f"Guitar ({setup.tuning_name})" if setup.tuning_name else "Guitar"
 
     # Merge tied notes on the same (string_number, pitch_midi) into continuous spans
-    spans: list[tuple[int, int, int, int]] = []  # (start_tick, end_tick, pitch_midi, velocity)
+    # Tuple: (start_tick, end_tick, pitch_midi, velocity, bend_semitones, bend_release)
+    spans: list[tuple[int, int, int, int, float | None, bool]] = []
     active_by_string: dict[tuple[int, int], int] = {}
 
     for measure in score.measures:
@@ -88,23 +113,48 @@ def _build_guitar_track(project: Project) -> bytes:
                 pitch = max(0, min(127, int(note.pitch_midi)))
                 arts = {str(a.value if hasattr(a, "value") else a) for a in note.articulations}
                 velocity = 30 if "dead_note" in arts else max(1, min(127, int(note.velocity)))
+                has_bend = ("bend" in arts) or (note.bend_semitones is not None)
+                bend_semi = (
+                    float(note.bend_semitones)
+                    if note.bend_semitones is not None
+                    else (1.0 if has_bend else None)
+                )
+                bend_rel = bool(note.bend_release)
                 key = (int(note.string_number), pitch)
                 if note.tied_from_prev and key in active_by_string:
                     idx = active_by_string[key]
-                    prev_start, _prev_end, prev_pitch, prev_vel = spans[idx]
-                    spans[idx] = (prev_start, max(_prev_end, end), prev_pitch, prev_vel)
+                    prev_start, _prev_end, prev_pitch, prev_vel, prev_bend, prev_rel = spans[idx]
+                    spans[idx] = (
+                        prev_start,
+                        max(_prev_end, end),
+                        prev_pitch,
+                        prev_vel,
+                        prev_bend if prev_bend is not None else bend_semi,
+                        prev_rel or bend_rel,
+                    )
                     current_keys[key] = idx
                 else:
-                    spans.append((start, end, pitch, velocity))
+                    spans.append((start, end, pitch, velocity, bend_semi, bend_rel))
                     current_keys[key] = len(spans) - 1
             active_by_string = current_keys
 
+    ch = channel & 0x0F
     events: list[tuple[int, int, bytes]] = [
-        (0, 0, bytes((0xC0 | channel, program & 0x7F))),
+        (0, 0, bytes((0xC0 | ch, program & 0x7F))),
     ]
-    for start, end, pitch, velocity in spans:
-        events.append((start, 2, bytes((0x90 | channel, pitch, velocity))))
-        events.append((end, 1, bytes((0x80 | channel, pitch, 0))))
+    for start, end, pitch, velocity, bend_semi, bend_rel in spans:
+        events.append((start, 3, bytes((0x90 | ch, pitch, velocity))))
+        if bend_semi is not None and bend_semi > 0.0:
+            # Standard +/-2 semitone pitch bend range around center 8192
+            bend_val = min(16383, 8192 + int(round((bend_semi / 2.0) * 8191)))
+            span_dur = max(1, end - start)
+            bend_tick = start + span_dur // 3 if span_dur >= 4 else start
+            events.append((bend_tick, 4, _pitch_wheel_bytes(ch, bend_val)))
+            if bend_rel and span_dur >= 6:
+                rel_tick = start + (2 * span_dur) // 3
+                events.append((rel_tick, 4, _pitch_wheel_bytes(ch, 8192)))
+            events.append((end, 2, _pitch_wheel_bytes(ch, 8192)))
+        events.append((end, 1, bytes((0x80 | ch, pitch, 0))))
 
     events.sort(key=lambda item: (item[0], item[1]))
 

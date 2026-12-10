@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.domain.ids import new_id, utc_now_iso
 
@@ -29,6 +30,15 @@ class ArticulationKind(StrEnum):
     BEND = "bend"
     DEAD_NOTE = "dead_note"
     HARMONIC = "harmonic"
+    PALM_MUTE = "palm_mute"
+    VIBRATO = "vibrato"
+    TAP = "tap"
+
+
+class TrackRole(StrEnum):
+    MAIN = "main"
+    LEAD = "lead"
+    RHYTHM = "rhythm"
 
 
 class ProjectStatus(StrEnum):
@@ -77,6 +87,9 @@ class TabNote(BaseModel):
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     tied_from_prev: bool = False
     articulations: list[ArticulationKind] = Field(default_factory=list)
+    bend_semitones: float | None = Field(default=None, ge=0.25, le=3.0)
+    bend_release: bool = False
+    slide_type: Literal["shift", "in_up", "out_down"] | None = None
     user_locked: bool = False
 
 
@@ -130,6 +143,13 @@ class RawNoteEvent(BaseModel):
     string_hint: int | None = Field(default=None, ge=1, le=6)
     fret_hint: int | None = Field(default=None, ge=0, le=24)
     articulation_hint: str | None = None
+    articulations: list[ArticulationKind] = Field(default_factory=list)
+    bend_semitones: float | None = Field(default=None, ge=0.25, le=3.0)
+    bend_release: bool = False
+    slide_type: Literal["shift", "in_up", "out_down"] | None = None
+    pan: float | None = Field(default=None, ge=-1.0, le=1.0)
+    timbre_brightness: float | None = Field(default=None, ge=0.0, le=1.0)
+    source_program_kind: str | None = None
 
     @property
     def duration_sec(self) -> float:
@@ -145,6 +165,13 @@ class GuitarScore(BaseModel):
     setup: InstrumentSetup = Field(default_factory=InstrumentSetup)
     beat_anchors: list[BeatAnchor] = Field(default_factory=list)
     measures: list[ScoreMeasure] = Field(default_factory=list)
+
+
+class ScoreTrack(BaseModel):
+    track_id: str = Field(default_factory=lambda: new_id("trk"))
+    role: TrackRole = TrackRole.MAIN
+    name: str = "Main Guitar"
+    score: GuitarScore = Field(default_factory=GuitarScore)
 
 
 class MediaAssets(BaseModel):
@@ -196,10 +223,35 @@ class Project(BaseModel):
     media: MediaAssets = Field(default_factory=MediaAssets)
     analysis: AnalysisInfo = Field(default_factory=AnalysisInfo)
     score: GuitarScore = Field(default_factory=GuitarScore)
+    tracks: list[ScoreTrack] = Field(default_factory=list)
+    active_track_id: str | None = None
     capo_candidates: list[CapoCandidate] = Field(default_factory=list)
     raw_notes: list[RawNoteEvent] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     error: str | None = None
+
+    @model_validator(mode="after")
+    def _sync_active_track_score(self) -> Project:
+        self.sync_active_score()
+        return self
+
+    def get_active_track(self) -> ScoreTrack | None:
+        if not self.tracks:
+            return None
+        if self.active_track_id:
+            for track in self.tracks:
+                if track.track_id == self.active_track_id:
+                    return track
+        for track in self.tracks:
+            if track.role == TrackRole.MAIN:
+                return track
+        return self.tracks[0]
+
+    def sync_active_score(self) -> None:
+        active = self.get_active_track()
+        if active is not None:
+            self.active_track_id = active.track_id
+            self.score = active.score
 
     def to_summary(self) -> ProjectSummary:
         return ProjectSummary(

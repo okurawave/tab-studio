@@ -75,7 +75,11 @@ class UpdateNotePatch(BaseModel):
     fret: int | None = Field(default=None, ge=0, le=24)
     pitch_midi: int | None = Field(default=None, ge=0, le=127)
     articulations: list[ArticulationKind] | None = None
+    bend_semitones: float | None = Field(default=None, ge=0.25, le=3.0)
+    bend_release: bool | None = None
+    slide_type: Literal["shift", "in_up", "out_down"] | None = None
     delete: bool = False
+    track_id: str | None = None
 
 
 class ShiftStringPatch(BaseModel):
@@ -83,6 +87,7 @@ class ShiftStringPatch(BaseModel):
     note_id: str
     target_string: int | None = Field(default=None, ge=1, le=6)
     delta_string: int | None = Field(default=None, ge=-5, le=5)
+    track_id: str | None = None
 
 
 class SetSetupPatch(BaseModel):
@@ -92,6 +97,7 @@ class SetSetupPatch(BaseModel):
     capo_fret: int | None = Field(default=None, ge=0, le=12)
     is_acoustic: bool | None = None
     fingering_mode: FingeringMode | None = None
+    track_id: str | None = None
 
     @field_validator("open_strings_midi")
     @classmethod
@@ -110,15 +116,27 @@ class RegridRhythmPatch(BaseModel):
     action: Literal["regrid_rhythm"] = "regrid_rhythm"
     tempo_multiplier: float = Field(default=1.0, gt=0.1, le=4.0)
     beat_offset: int = Field(default=0, ge=-16, le=16)
+    track_id: str | None = None
 
 
 class ReplaceScorePatch(BaseModel):
     action: Literal["replace_score"] = "replace_score"
     score: GuitarScore
+    track_id: str | None = None
+
+
+class SelectTrackPatch(BaseModel):
+    action: Literal["select_track"] = "select_track"
+    track_id: str
 
 
 ScorePatchRequest = Annotated[
-    UpdateNotePatch | ShiftStringPatch | SetSetupPatch | RegridRhythmPatch | ReplaceScorePatch,
+    UpdateNotePatch
+    | ShiftStringPatch
+    | SetSetupPatch
+    | RegridRhythmPatch
+    | ReplaceScorePatch
+    | SelectTrackPatch,
     Field(discriminator="action"),
 ]
 

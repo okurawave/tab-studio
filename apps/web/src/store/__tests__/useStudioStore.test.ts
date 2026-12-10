@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../api/client';
+import { SyncPlayerEngine } from '../../audio/SyncPlayerEngine';
 import { PPQ, type Project } from '../../types/api';
 import { useStudioStore } from '../useStudioStore';
 
@@ -109,6 +110,7 @@ describe('useStudioStore', () => {
       selectedNote: { measureIndex: 0, beatId: 'b0', noteId: 'n1' },
       loopStartMeasure: null,
       loopEndMeasure: null,
+      showDualTracks: false,
       toast: null,
     });
   });
@@ -172,5 +174,150 @@ describe('useStudioStore', () => {
     useStudioStore.getState().clearLoopMeasures();
     expect(useStudioStore.getState().loopStartMeasure).toBeNull();
     expect(useStudioStore.getState().loopEndMeasure).toBeNull();
+  });
+
+  it('selects tracks optimistically, forwards track_id on mutations, and rolls back on failure', async () => {
+    const baseProj = makeProject();
+    const leadScore = JSON.parse(JSON.stringify(baseProj.score));
+    leadScore.measures[0].beats[0].notes[0].note_id = 'n_lead';
+    leadScore.measures[0].beats[0].notes[0].fret = 12;
+    leadScore.measures[0].beats[0].notes[0].pitch_midi = 76;
+
+    const multiProj: Project = {
+      ...baseProj,
+      active_track_id: 'trk_main',
+      tracks: [
+        { track_id: 'trk_main', role: 'main', name: 'Main Guitar', score: baseProj.score },
+        { track_id: 'trk_lead', role: 'lead', name: 'Lead Guitar', score: leadScore },
+      ],
+    };
+
+    useStudioStore.setState({ activeProject: multiProj });
+
+    const patchSpy = vi
+      .spyOn(apiClient, 'patchScore')
+      .mockImplementation(async (_id, payload) => {
+        if (payload.action === 'select_track') {
+          return {
+            ...multiProj,
+            active_track_id: payload.track_id,
+            score: leadScore,
+          };
+        }
+        return useStudioStore.getState().activeProject!;
+      });
+
+    await useStudioStore.getState().selectTrack('trk_lead');
+    expect(patchSpy).toHaveBeenCalledWith('proj_1', {
+      action: 'select_track',
+      track_id: 'trk_lead',
+    });
+    expect(useStudioStore.getState().activeProject?.active_track_id).toBe('trk_lead');
+    expect(useStudioStore.getState().activeProject?.score.measures[0].beats[0].notes[0].note_id).toBe(
+      'n_lead'
+    );
+
+    await useStudioStore.getState().updateNote('n_lead', {
+      articulations: ['bend'],
+      bend_semitones: 0.5,
+      bend_release: true,
+    });
+    expect(patchSpy).toHaveBeenLastCalledWith('proj_1', {
+      action: 'update_note',
+      note_id: 'n_lead',
+      articulations: ['bend'],
+      bend_semitones: 0.5,
+      bend_release: true,
+      track_id: 'trk_lead',
+    });
+
+    // Rollback on selectTrack failure
+    patchSpy.mockRejectedValueOnce(new Error('network down'));
+    await useStudioStore.getState().selectTrack('trk_main');
+    expect(useStudioStore.getState().activeProject?.active_track_id).toBe('trk_lead');
+    expect(useStudioStore.getState().toast?.kind).toBe('error');
+  });
+
+  it('SyncPlayerEngine synthesizes bend glide, vibrato LFO, and palm-mute lowpass damping', () => {
+    const originalAudioContext = window.AudioContext;
+    const oscs: Array<{
+      type: string;
+      frequency: { setValueAtTime: ReturnType<typeof vi.fn>; linearRampToValueAtTime: ReturnType<typeof vi.fn>; exponentialRampToValueAtTime: ReturnType<typeof vi.fn> };
+      detune: { setValueAtTime: ReturnType<typeof vi.fn> };
+    }> = [];
+    const filters: Array<{
+      frequency: { setValueAtTime: ReturnType<typeof vi.fn>; exponentialRampToValueAtTime: ReturnType<typeof vi.fn> };
+    }> = [];
+
+    class FakeAudioContext {
+      currentTime = 1.0;
+      state = 'running';
+      destination = {};
+      createGain() {
+        return {
+          gain: {
+            value: 1,
+            setValueAtTime: vi.fn(),
+            linearRampToValueAtTime: vi.fn(),
+            exponentialRampToValueAtTime: vi.fn(),
+            setTargetAtTime: vi.fn(),
+          },
+          connect: vi.fn(),
+        };
+      }
+      createOscillator() {
+        const osc = {
+          type: 'sine',
+          frequency: {
+            setValueAtTime: vi.fn(),
+            linearRampToValueAtTime: vi.fn(),
+            exponentialRampToValueAtTime: vi.fn(),
+          },
+          detune: { setValueAtTime: vi.fn() },
+          connect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        };
+        oscs.push(osc);
+        return osc;
+      }
+      createBiquadFilter() {
+        const f = {
+          type: 'lowpass',
+          Q: { value: 1 },
+          frequency: {
+            setValueAtTime: vi.fn(),
+            exponentialRampToValueAtTime: vi.fn(),
+          },
+          connect: vi.fn(),
+        };
+        filters.push(f);
+        return f;
+      }
+      resume = vi.fn().mockResolvedValue(undefined);
+      close = vi.fn().mockResolvedValue(undefined);
+    }
+
+    window.AudioContext = FakeAudioContext as unknown as typeof AudioContext;
+    try {
+      const engine = new SyncPlayerEngine();
+      // Bend + release + vibrato
+      engine.previewNote(64, false, {
+        bendSemitones: 1.0,
+        bendRelease: true,
+        isVibrato: true,
+      });
+      // oscs[0]=fund, oscs[1]=harm, oscs[2]=vibrato LFO (5.5Hz)
+      expect(oscs[0].frequency.linearRampToValueAtTime).toHaveBeenCalledTimes(2);
+      expect(oscs[2].frequency.setValueAtTime).toHaveBeenCalledWith(5.5, expect.any(Number));
+
+      // Palm mute uses lowpass <= 650Hz
+      engine.previewNote(40, false, { isPalmMute: true });
+      const pmCutoffArg = filters[filters.length - 1].frequency.setValueAtTime.mock.calls[0][0];
+      expect(pmCutoffArg).toBeLessThanOrEqual(650);
+      engine.dispose();
+    } finally {
+      window.AudioContext = originalAudioContext;
+    }
   });
 });

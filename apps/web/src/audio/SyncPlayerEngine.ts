@@ -22,12 +22,23 @@ export interface SyncPlayerState {
 
 type StateListener = (state: SyncPlayerState) => void;
 
+export interface SynthArticulationOptions {
+  bendSemitones?: number;
+  bendRelease?: boolean;
+  isPalmMute?: boolean;
+  isVibrato?: boolean;
+}
+
 interface ScheduledSynthNote {
   timeMs: number;
   durationMs: number;
   pitchMidi: number;
   velocity: number;
   isDead: boolean;
+  bendSemitones: number;
+  bendRelease: boolean;
+  isPalmMute: boolean;
+  isVibrato: boolean;
 }
 
 function midiToFreq(midi: number): number {
@@ -150,12 +161,17 @@ export class SyncPlayerEngine {
 
         for (const note of beat.notes) {
           if (note.tied_from_prev) continue;
+          const hasBend = note.articulations.includes('bend');
           notes.push({
             timeMs: startMs,
             durationMs: durMs,
             pitchMidi: note.pitch_midi,
             velocity: note.velocity ?? 90,
             isDead: note.articulations.includes('dead_note'),
+            bendSemitones: hasBend ? (note.bend_semitones ?? 1.0) : 0,
+            bendRelease: hasBend && Boolean(note.bend_release),
+            isPalmMute: note.articulations.includes('palm_mute'),
+            isVibrato: note.articulations.includes('vibrato'),
           });
         }
       }
@@ -350,7 +366,11 @@ export class SyncPlayerEngine {
    * Preview a single guitar note immediately (used when editing frets or shifting strings).
    * Routes directly to `masterGain` so previews stay audible even when `tabSynthMix === 0`.
    */
-  previewNote(pitchMidi: number, isDead = false): void {
+  previewNote(
+    pitchMidi: number,
+    isDead = false,
+    options?: SynthArticulationOptions
+  ): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
     if (ctx.state === 'suspended') {
@@ -363,7 +383,8 @@ export class SyncPlayerEngine {
       0.55,
       0.7,
       isDead,
-      this.masterGain
+      this.masterGain,
+      options
     );
   }
 
@@ -587,7 +608,21 @@ export class SyncPlayerEngine {
       const scheduleAt = ctx.currentTime + Math.max(0, deltaMs / (1000 * this.state.playbackRate));
       const durSec = Math.max(0.08, Math.min(2.2, note.durationMs / (1000 * this.state.playbackRate)));
       const gainLevel = Math.max(0.08, Math.min(0.45, (note.velocity / 127) * 0.36));
-      this.triggerPluckedGuitarNote(ctx, scheduleAt, note.pitchMidi, gainLevel, durSec, note.isDead);
+      this.triggerPluckedGuitarNote(
+        ctx,
+        scheduleAt,
+        note.pitchMidi,
+        gainLevel,
+        durSec,
+        note.isDead,
+        undefined,
+        {
+          bendSemitones: note.bendSemitones,
+          bendRelease: note.bendRelease,
+          isPalmMute: note.isPalmMute,
+          isVibrato: note.isVibrato,
+        }
+      );
     }
   }
 
@@ -602,7 +637,8 @@ export class SyncPlayerEngine {
     amplitude: number,
     durationSec: number,
     isDead: boolean,
-    destinationOverride?: AudioNode
+    destinationOverride?: AudioNode,
+    options?: SynthArticulationOptions
   ): void {
     const destination = destinationOverride ?? this.synthGain ?? this.masterGain;
     if (!destination) return;
@@ -623,6 +659,11 @@ export class SyncPlayerEngine {
       return;
     }
 
+    const bendSemitones = Math.max(0, options?.bendSemitones ?? 0);
+    const bendRelease = Boolean(options?.bendRelease);
+    const isPalmMute = Boolean(options?.isPalmMute);
+    const isVibrato = Boolean(options?.isVibrato);
+
     const freq = midiToFreq(pitchMidi);
     const oscFund = ctx.createOscillator();
     const oscHarm = ctx.createOscillator();
@@ -635,19 +676,92 @@ export class SyncPlayerEngine {
     oscHarm.type = 'triangle';
     oscHarm.frequency.setValueAtTime(freq * 2, startTime);
 
-    // Guitar string brightness decays rapidly after the pick attack
-    filter.type = 'lowpass';
-    filter.Q.value = 1.4;
-    filter.frequency.setValueAtTime(Math.min(7200, freq * 8), startTime);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(380, freq * 1.9), startTime + Math.min(0.35, durationSec));
+    // Bend pitch envelope (up and optional release back to base pitch)
+    if (bendSemitones > 0) {
+      const targetFreq = midiToFreq(pitchMidi + bendSemitones);
+      const attackOffset = Math.min(0.04, durationSec * 0.15);
+      const bendPeakTime = startTime + Math.max(attackOffset + 0.06, Math.min(0.32, durationSec * (bendRelease ? 0.45 : 0.55)));
+      oscFund.frequency.setValueAtTime(freq, startTime + attackOffset);
+      oscHarm.frequency.setValueAtTime(freq * 2, startTime + attackOffset);
 
-    env.gain.setValueAtTime(0.0008, startTime);
-    env.gain.linearRampToValueAtTime(amplitude, startTime + 0.008);
-    env.gain.exponentialRampToValueAtTime(amplitude * 0.38, startTime + Math.min(0.18, durationSec * 0.5));
-    env.gain.exponentialRampToValueAtTime(0.0008, startTime + durationSec + 0.14);
+      if (typeof oscFund.frequency.linearRampToValueAtTime === 'function') {
+        oscFund.frequency.linearRampToValueAtTime(targetFreq, bendPeakTime);
+        oscHarm.frequency.linearRampToValueAtTime(targetFreq * 2, bendPeakTime);
+        if (bendRelease) {
+          const holdEnd = startTime + Math.max(bendPeakTime - startTime + 0.04, durationSec * 0.58);
+          const releaseEnd = startTime + Math.max(holdEnd - startTime + 0.05, durationSec * 0.92);
+          oscFund.frequency.setValueAtTime(targetFreq, holdEnd);
+          oscHarm.frequency.setValueAtTime(targetFreq * 2, holdEnd);
+          oscFund.frequency.linearRampToValueAtTime(freq, releaseEnd);
+          oscHarm.frequency.linearRampToValueAtTime(freq * 2, releaseEnd);
+        }
+      }
+    }
+
+    // Vibrato LFO (5.5Hz sine, ±25 cents after initial 80ms attack)
+    let lfoOsc: OscillatorNode | null = null;
+    const stopTail = isPalmMute ? 0.05 : 0.18;
+    const noteEndTime = startTime + (isPalmMute ? Math.min(0.22, durationSec * 0.65) : durationSec) + stopTail;
+    if (isVibrato && durationSec > 0.1) {
+      lfoOsc = ctx.createOscillator();
+      const lfoGain = ctx.createGain();
+      lfoOsc.type = 'sine';
+      lfoOsc.frequency.setValueAtTime(5.5, startTime);
+
+      const vibratoDelay = startTime + 0.08;
+      const hasDetune = Boolean(oscFund.detune && oscHarm.detune);
+      const depth = hasDetune ? 25 : freq * (Math.pow(2, 25 / 1200) - 1);
+
+      lfoGain.gain.setValueAtTime(0, startTime);
+      lfoGain.gain.setValueAtTime(0, vibratoDelay);
+      if (typeof lfoGain.gain.linearRampToValueAtTime === 'function') {
+        lfoGain.gain.linearRampToValueAtTime(depth, vibratoDelay + 0.04);
+      } else {
+        lfoGain.gain.setValueAtTime(depth, vibratoDelay + 0.04);
+      }
+
+      lfoOsc.connect(lfoGain);
+      if (hasDetune) {
+        lfoGain.connect(oscFund.detune);
+        lfoGain.connect(oscHarm.detune);
+      } else {
+        lfoGain.connect(oscFund.frequency);
+      }
+      lfoOsc.start(startTime);
+      lfoOsc.stop(noteEndTime);
+    }
+
+    // Filter & amplitude envelope (palm mute uses damped 650Hz cutoff & short decay)
+    filter.type = 'lowpass';
+    if (isPalmMute) {
+      filter.Q.value = 1.1;
+      const pmStartCutoff = Math.min(650, Math.max(280, freq * 3.5));
+      const pmEndCutoff = Math.max(180, Math.min(340, freq * 1.3));
+      const pmDecay = Math.min(0.12, durationSec * 0.45);
+      filter.frequency.setValueAtTime(pmStartCutoff, startTime);
+      filter.frequency.exponentialRampToValueAtTime(pmEndCutoff, startTime + pmDecay);
+
+      const envDur = Math.min(0.18, durationSec * 0.55);
+      env.gain.setValueAtTime(0.0008, startTime);
+      env.gain.linearRampToValueAtTime(amplitude * 0.85, startTime + 0.006);
+      env.gain.exponentialRampToValueAtTime(0.0008, startTime + envDur + 0.03);
+    } else {
+      // Guitar string brightness decays rapidly after the pick attack
+      filter.Q.value = 1.4;
+      filter.frequency.setValueAtTime(Math.min(7200, freq * 8), startTime);
+      filter.frequency.exponentialRampToValueAtTime(
+        Math.max(380, freq * 1.9),
+        startTime + Math.min(0.35, durationSec)
+      );
+
+      env.gain.setValueAtTime(0.0008, startTime);
+      env.gain.linearRampToValueAtTime(amplitude, startTime + 0.008);
+      env.gain.exponentialRampToValueAtTime(amplitude * 0.38, startTime + Math.min(0.18, durationSec * 0.5));
+      env.gain.exponentialRampToValueAtTime(0.0008, startTime + durationSec + 0.14);
+    }
 
     const harmGain = ctx.createGain();
-    harmGain.gain.value = 0.25;
+    harmGain.gain.value = isPalmMute ? 0.08 : 0.25;
 
     oscFund.connect(filter);
     oscHarm.connect(harmGain);
@@ -657,8 +771,8 @@ export class SyncPlayerEngine {
 
     oscFund.start(startTime);
     oscHarm.start(startTime);
-    oscFund.stop(startTime + durationSec + 0.18);
-    oscHarm.stop(startTime + durationSec + 0.18);
+    oscFund.stop(noteEndTime);
+    oscHarm.stop(noteEndTime);
   }
 }
 

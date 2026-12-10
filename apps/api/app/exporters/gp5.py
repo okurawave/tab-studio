@@ -1,7 +1,8 @@
 """Guitar Pro 5.10 binary exporter.
 
 Writes a standards-compliant GP5.10 (`FICHIER GUITAR PRO v5.10`) binary file
-from a `Project` / `GuitarScore`, supporting:
+from a `Project` / `GuitarScore` (single-track or multi-track), supporting:
+- Multi-track export from `project.tracks` with distinct names, MIDI channels, and colors
 - High-to-low 6-string tuning MIDI values
 - Capo fret offset (`track.offset`)
 - Acoustic / electric GM instrument selection
@@ -9,7 +10,8 @@ from a `Project` / `GuitarScore`, supporting:
 - Dotted notes and tuplets (e.g. 3:2 triplets)
 - Chord symbols written as beat text above beats
 - Note types: normal (1), tie (2), dead/muted note (3)
-- Note effect flags: hammer-on/pull-off, slide, bend, natural harmonic
+- Note & beat effect flags: hammer-on/pull-off, slide (shift/in_up/out_down),
+  bend (half/full/1.5 + bend-and-release), palm mute, vibrato, tap, natural harmonic
 """
 
 from __future__ import annotations
@@ -19,11 +21,18 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from app.domain.models import Project, ScoreBeat, ScoreMeasure, TabNote
+    from app.domain.models import GuitarScore, Project, ScoreBeat, ScoreMeasure, TabNote
 
 GP5_VERSION = "FICHIER GUITAR PRO v5.10"
 
 _STANDARD_DURATION_VALUES = (1, 2, 4, 8, 16, 32, 64)
+
+_TRACK_COLORS: tuple[tuple[int, int, int], ...] = (
+    (200, 60, 40),   # Track 0 electric (or acoustic amber)
+    (56, 189, 248),  # Track 1 (Lead)
+    (168, 85, 247),  # Track 2 (Rhythm)
+    (34, 197, 94),   # Track 3 fallback
+)
 
 
 @dataclass
@@ -35,8 +44,13 @@ class _GP5Note:
     dead: bool = False
     hammer: bool = False
     slide: bool = False
+    slide_type: str | None = None
     bend: bool = False
+    bend_semitones: float | None = None
+    bend_release: bool = False
     harmonic: bool = False
+    palm_mute: bool = False
+    vibrato: bool = False
 
 
 @dataclass
@@ -45,6 +59,7 @@ class _GP5Beat:
     dotted: bool = False
     tuplet_enters: int | None = None
     rest: bool = False
+    tap: bool = False
     text: str | None = None
     notes: list[_GP5Note] = field(default_factory=list)
 
@@ -92,31 +107,81 @@ class _Writer:
         self.buffer += encoded
 
 
+def _whole_rest_measure() -> list[_GP5Beat]:
+    return [_GP5Beat(duration_value=1, rest=True)]
+
+
+def _collect_export_tracks(project: Project) -> list[tuple[str, GuitarScore]]:
+    if project.tracks:
+        return [
+            (track.name or f"Guitar {idx + 1}", track.score)
+            for idx, track in enumerate(project.tracks)
+        ]
+    setup = project.score.setup
+    track_name = f"Guitar ({setup.tuning_name})" if setup.tuning_name else "Guitar"
+    return [(track_name, project.score)]
+
+
 def export_gp5(project: Project) -> bytes:
-    """Serialize a `Project`'s `GuitarScore` into a valid GP5.10 binary document."""
-    score = project.score
-    setup = score.setup
-    ppq = int(score.ppq or 960)
-    bpm = max(20, min(320, int(round(score.bpm or 120.0))))
+    """Serialize a `Project`'s track(s) into a valid GP5.10 binary document."""
+    export_tracks = _collect_export_tracks(project)
+    ref_score = project.score if project.score.measures or not export_tracks else export_tracks[0][1]
+    ppq = int(ref_score.ppq or 960)
+    bpm = max(20, min(320, int(round(ref_score.bpm or 120.0))))
     default_sig = (
-        int(score.time_signature[0]) if score.time_signature else 4,
-        int(score.time_signature[1]) if score.time_signature else 4,
+        int(ref_score.time_signature[0]) if ref_score.time_signature else 4,
+        int(ref_score.time_signature[1]) if ref_score.time_signature else 4,
     )
 
-    measures = list(score.measures)
-    if not measures:
-        signatures = [default_sig]
-        gp_measures = [[_GP5Beat(duration_value=1, rest=True)]]
-    else:
-        signatures = [
-            (max(1, int(m.numerator or default_sig[0])), max(1, int(m.denominator or default_sig[1])))
-            for m in measures
-        ]
-        gp_measures = [_convert_measure(m, ppq) for m in measures]
+    per_track_measures: list[list[list[_GP5Beat]]] = []
+    max_measures = 1
+    for _name, t_score in export_tracks:
+        t_ppq = int(t_score.ppq or ppq)
+        raw_measures = list(t_score.measures)
+        if not raw_measures:
+            converted = [_whole_rest_measure()]
+        else:
+            converted = [_convert_measure(m, t_ppq) for m in raw_measures]
+        max_measures = max(max_measures, len(converted))
+        per_track_measures.append(converted)
 
-    measure_count = len(gp_measures)
-    track_count = 1
-    instrument_program = 25 if setup.is_acoustic else 27
+    # Pad shorter tracks with whole-rest measures so all tracks have matching measure_count
+    for converted in per_track_measures:
+        while len(converted) < max_measures:
+            converted.append(_whole_rest_measure())
+
+    ref_measures = list(ref_score.measures)
+    signatures: list[tuple[int, int]] = []
+    for m_idx in range(max_measures):
+        if m_idx < len(ref_measures):
+            m = ref_measures[m_idx]
+            signatures.append(
+                (
+                    max(1, int(m.numerator or default_sig[0])),
+                    max(1, int(m.denominator or default_sig[1])),
+                )
+            )
+        else:
+            signatures.append(signatures[-1] if signatures else default_sig)
+
+    measure_count = max_measures
+    track_count = len(export_tracks)
+
+    # Assign distinct MIDI channel pairs: (1,2), (3,4), (5,6), skipping GM percussion channel 10 (slot 9)
+    channel_assignments: list[tuple[int, int]] = []
+    next_slot = 0
+    for _ in export_tracks:
+        if next_slot % 16 in (8, 9):
+            next_slot += 2
+        primary_1based = next_slot + 1
+        effect_1based = next_slot + 2
+        channel_assignments.append((primary_1based, effect_1based))
+        next_slot += 2
+
+    track_programs = [
+        25 if t_score.setup.is_acoustic else 27
+        for _name, t_score in export_tracks
+    ]
 
     writer = _Writer()
 
@@ -181,7 +246,7 @@ def export_gp5(project: Project) -> bytes:
     writer.int(0)  # octave
 
     # 7. MIDI channels (64 slots)
-    _write_channels(writer, instrument_program)
+    _write_channels(writer, channel_assignments, track_programs)
 
     # 8. Musical directions (19 shorts) + master reverb int
     for _ in range(19):
@@ -218,29 +283,48 @@ def export_gp5(project: Project) -> bytes:
         writer.byte(0)  # triplet feel = none
         previous_sig = signature
 
-    # 11. Track definition (single guitar track)
-    track_name = f"Guitar ({setup.tuning_name})" if setup.tuning_name else "Guitar"
-    _write_guitar_track(
-        writer,
-        name=track_name,
-        open_strings_midi=list(setup.open_strings_midi),
-        capo_fret=int(setup.capo_fret),
-        is_acoustic=bool(setup.is_acoustic),
-    )
+    # 11. Track definitions (track 0 has 1 leading byte; subsequent tracks have none)
+    for t_idx, (track_name, t_score) in enumerate(export_tracks):
+        t_setup = t_score.setup
+        primary_ch, effect_ch = channel_assignments[t_idx]
+        if t_idx == 0 and t_setup.is_acoustic:
+            color = (217, 119, 6)
+        else:
+            color = _TRACK_COLORS[t_idx % len(_TRACK_COLORS)]
+        _write_guitar_track(
+            writer,
+            name=track_name,
+            open_strings_midi=list(t_setup.open_strings_midi),
+            capo_fret=int(t_setup.capo_fret),
+            channel=primary_ch,
+            effect_channel=effect_ch,
+            color=color,
+            leading_byte=(t_idx == 0),
+        )
     writer.placeholder(1)
 
-    # 12. Measure beat streams
-    for beats in gp_measures:
-        _write_measure(writer, beats)
+    # 12. Measure beat streams (measure-major, then track-minor)
+    for measure_idx in range(measure_count):
+        for track_idx in range(track_count):
+            _write_measure(writer, per_track_measures[track_idx][measure_idx])
 
     return bytes(writer.buffer)
 
 
-def _write_channels(writer: _Writer, guitar_program: int) -> None:
+def _write_channels(
+    writer: _Writer,
+    channel_assignments: list[tuple[int, int]],
+    track_programs: list[int],
+) -> None:
+    slot_programs: dict[int, int] = {}
+    for (primary_1based, effect_1based), program in zip(channel_assignments, track_programs):
+        slot_programs[primary_1based - 1] = program
+        slot_programs[effect_1based - 1] = program
+
     for slot in range(64):
         percussion = slot % 16 == 9
-        if slot in (0, 1):
-            instrument = guitar_program
+        if slot in slot_programs:
+            instrument = slot_programs[slot]
             volume, balance = 104, 64
         else:
             instrument = 0 if percussion else 25
@@ -269,10 +353,14 @@ def _write_guitar_track(
     name: str,
     open_strings_midi: list[int],
     capo_fret: int,
-    is_acoustic: bool,
+    channel: int = 1,
+    effect_channel: int = 2,
+    color: tuple[int, int, int] = (200, 60, 40),
+    leading_byte: bool = True,
 ) -> None:
-    # GP5.10 track 1 leading byte
-    writer.placeholder(1)
+    # GP5.10 track 0 has 1 leading byte before flags; subsequent tracks have none
+    if leading_byte:
+        writer.placeholder(1)
     flags = 0x08 | 0x80  # visible + guitar track
     writer.byte(flags)
     writer.bytestring(name or "Guitar", 40)
@@ -285,20 +373,15 @@ def _write_guitar_track(
         writer.int(int(strings[index]) if index < string_count else 0)
 
     writer.int(1)  # MIDI port
-    writer.int(1)  # MIDI channel (1-based)
-    writer.int(2)  # MIDI effect channel (1-based)
+    writer.int(channel)  # MIDI channel (1-based)
+    writer.int(effect_channel)  # MIDI effect channel (1-based)
     writer.int(24)  # fret count
     writer.int(max(0, min(24, int(capo_fret))))  # capo offset (`track.offset`)
 
     # Track RGB color + padding
-    if is_acoustic:
-        writer.byte(217)
-        writer.byte(119)
-        writer.byte(6)
-    else:
-        writer.byte(200)
-        writer.byte(60)
-        writer.byte(40)
+    writer.byte(color[0])
+    writer.byte(color[1])
+    writer.byte(color[2])
     writer.placeholder(1)
 
     # GP5.10 track settings & RSE fields
@@ -329,14 +412,17 @@ def _write_measure(writer: _Writer, beats: list[_GP5Beat]) -> None:
 
 
 def _write_beat(writer: _Writer, beat: _GP5Beat) -> None:
+    is_rest = beat.rest or not beat.notes
     flags = 0
     if beat.dotted:
         flags |= 0x01
     if beat.text:
         flags |= 0x04
+    if beat.tap and not is_rest:
+        flags |= 0x08
     if beat.tuplet_enters and beat.tuplet_enters > 1:
         flags |= 0x20
-    if beat.rest or not beat.notes:
+    if is_rest:
         flags |= 0x40
 
     writer.byte(flags)
@@ -353,6 +439,12 @@ def _write_beat(writer: _Writer, beat: _GP5Beat) -> None:
 
     if flags & 0x04:
         writer.int_byte_string(beat.text or "")
+
+    if flags & 0x08:
+        # GP5 beat effects: flags1 |= 0x20 (tap/slap/pop), flags2 = 0, tap=1
+        writer.byte(0x20)
+        writer.byte(0x00)
+        writer.signed(1)
 
     notes = [] if (flags & 0x40) else [n for n in beat.notes if 1 <= n.string <= 7]
     # Deduplicate by string (GP5 allows 1 note per string per beat)
@@ -374,7 +466,14 @@ def _write_beat(writer: _Writer, beat: _GP5Beat) -> None:
 
 
 def _write_note(writer: _Writer, note: _GP5Note) -> None:
-    has_effects = note.hammer or note.slide or note.bend or note.harmonic
+    has_effects = (
+        note.hammer
+        or note.slide
+        or note.bend
+        or note.harmonic
+        or note.palm_mute
+        or note.vibrato
+    )
     note_flags = 0x20 | 0x10
     if has_effects:
         note_flags |= 0x08
@@ -399,6 +498,18 @@ def _write_note(writer: _Writer, note: _GP5Note) -> None:
         _write_note_effects(writer, note)
 
 
+def _encode_bend_value(bend_semitones: float | None) -> int:
+    if bend_semitones is None:
+        return 100
+    if bend_semitones <= 0.75:
+        return 50
+    if bend_semitones <= 1.25:
+        return 100
+    if bend_semitones <= 1.75:
+        return 150
+    return min(300, max(50, int(round(bend_semitones * 100))))
+
+
 def _write_note_effects(writer: _Writer, note: _GP5Note) -> None:
     flags1 = 0
     flags2 = 0
@@ -406,27 +517,44 @@ def _write_note_effects(writer: _Writer, note: _GP5Note) -> None:
         flags1 |= 0x01
     if note.hammer:
         flags1 |= 0x02
+    if note.palm_mute:
+        flags2 |= 0x02
     if note.slide:
         flags2 |= 0x08
     if note.harmonic:
         flags2 |= 0x10
+    if note.vibrato:
+        flags2 |= 0x40
 
     writer.byte(flags1)
     writer.byte(flags2)
 
     if flags1 & 0x01:
-        # Simple full-step bend curve
-        writer.signed(1)  # bend type = Bend
-        writer.int(100)  # value (100 = whole step)
-        writer.int(3)  # 3 points
-        for pos, val in ((0, 0), (30, 100), (60, 100)):
-            writer.int(pos)
+        val = _encode_bend_value(note.bend_semitones)
+        if note.bend_release:
+            writer.signed(2)  # bend type = Bend and Release
             writer.int(val)
+            writer.int(4)
+            points = ((0, 0), (20, val), (40, val), (60, 0))
+        else:
+            writer.signed(1)  # bend type = Bend
+            writer.int(val)
+            writer.int(3)
+            points = ((0, 0), (30, val), (60, val))
+        for pos, pval in points:
+            writer.int(pos)
+            writer.int(pval)
             writer.boolean(False)
 
     if flags2 & 0x08:
-        # GP5 slide bitmask: 0x01 = shift slide
-        writer.byte(0x01)
+        # GP5.10 slide bitmask: 0x01=shift, 0x04=out downwards, 0x10=in from below
+        if note.slide_type == "in_up":
+            slide_mask = 0x10
+        elif note.slide_type == "out_down":
+            slide_mask = 0x04
+        else:
+            slide_mask = 0x01
+        writer.byte(slide_mask)
 
     if flags2 & 0x10:
         # GP5 harmonic type: 1 = natural harmonic (no trailing bytes)
@@ -462,12 +590,17 @@ def _convert_measure(measure: ScoreMeasure, ppq: int) -> list[_GP5Beat]:
         duration_value, dotted, tuplet_enters = _resolve_duration(beat, ppq)
         is_rest = bool(beat.is_rest) or len(beat.notes) == 0
         gp_notes = [] if is_rest else [_convert_note(n) for n in beat.notes]
+        beat_tap = (not is_rest) and any(
+            "tap" in {str(a.value if hasattr(a, "value") else a) for a in n.articulations}
+            for n in beat.notes
+        )
         result.append(
             _GP5Beat(
                 duration_value=duration_value,
                 dotted=dotted,
                 tuplet_enters=tuplet_enters,
                 rest=is_rest,
+                tap=beat_tap,
                 text=chord_by_beat.get(idx),
                 notes=gp_notes,
             )
@@ -484,9 +617,14 @@ def _convert_note(note: TabNote) -> _GP5Note:
         tie=bool(note.tied_from_prev),
         dead="dead_note" in arts,
         hammer=("hammer_on" in arts or "pull_off" in arts),
-        slide="slide" in arts,
-        bend="bend" in arts,
+        slide=("slide" in arts or note.slide_type is not None),
+        slide_type=note.slide_type,
+        bend=("bend" in arts or note.bend_semitones is not None),
+        bend_semitones=note.bend_semitones,
+        bend_release=bool(note.bend_release),
         harmonic="harmonic" in arts,
+        palm_mute="palm_mute" in arts,
+        vibrato="vibrato" in arts,
     )
 
 

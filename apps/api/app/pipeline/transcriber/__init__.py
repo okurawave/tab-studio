@@ -8,6 +8,7 @@ from app.pipeline.transcriber.custom_backend import (
     CustomModelManifest,
     discover_custom_transcribers,
 )
+from app.pipeline.transcriber.ensemble import HybridEnsembleTranscriber
 from app.pipeline.transcriber.oss_backends import (
     BasicPitchTranscriber,
     GuitarDSPTranscriber,
@@ -17,6 +18,7 @@ from app.pipeline.transcriber.oss_backends import (
 
 def _builtin_transcribers() -> list[TranscriberBackend]:
     return [
+        HybridEnsembleTranscriber(),
         YourMT3Transcriber(),
         BasicPitchTranscriber(),
         GuitarDSPTranscriber(),
@@ -62,7 +64,7 @@ def get_transcriber(
         if prefixed is not None and prefixed.is_available():
             return prefixed
 
-    # Priority order for auto selection: available custom -> yourmt3 -> basic_pitch -> guitar_dsp
+    # Priority order for auto selection: available custom -> hybrid_ensemble -> yourmt3 -> basic_pitch -> guitar_dsp
     for backend in all_backends:
         if backend.is_available():
             return backend
@@ -75,6 +77,7 @@ __all__ = [
     "CustomCheckpointTranscriber",
     "CustomModelManifest",
     "GuitarDSPTranscriber",
+    "HybridEnsembleTranscriber",
     "TranscriberBackend",
     "TranscriberMeta",
     "YourMT3Transcriber",

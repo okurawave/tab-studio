@@ -24,6 +24,9 @@ from app.domain.models import (
     MediaAssets,
     Project,
     ProjectStatus,
+    RawNoteEvent,
+    ScoreTrack,
+    TrackRole,
 )
 from app.pipeline.demo import write_demo_audio
 from app.pipeline.ingest import IngestResult, ingest_file, ingest_url
@@ -396,6 +399,7 @@ class JobRunner:
         # Lazy imports so pipeline modules load cleanly on demand
         from app.pipeline.fingering import rank_capo_and_tunings, solve_fingering
         from app.pipeline.quantizer import quantize_raw_notes
+        from app.pipeline.track_splitter import split_guitar_streams
 
         project_id = project.project_id
         allow_heavy = self._allow_heavy_ml()
@@ -414,6 +418,9 @@ class JobRunner:
         bpm = project.score.bpm or 120.0
         time_signature = project.score.time_signature or (4, 4)
         beat_anchors = list(project.score.beat_anchors)
+        bass_path: Path | None = None
+        lead_aux_path: Path | None = None
+        stem_envelopes_path: Path | None = None
 
         if start_from == "separation":
             # Stage 2: Guitar stem separation
@@ -435,6 +442,9 @@ class JobRunner:
             mix_classification = sep.mix_classification
             separation_engine = sep.separation_engine
             guitar_path = sep.guitar_path
+            bass_path = sep.bass_path
+            lead_aux_path = sep.lead_aux_path
+            stem_envelopes_path = sep.stem_envelopes_path
             if sep.device_used.startswith("cuda"):
                 device_used = sep.device_used
             warnings.extend(sep.warnings)
@@ -457,6 +467,9 @@ class JobRunner:
                 rhythm_source,
                 prefer_gpu=True,
                 allow_beat_this=allow_heavy,
+                time_signature=None,
+                guitar_wav_path=guitar_path if guitar_path.is_file() else None,
+                bass_wav_path=bass_path if (bass_path is not None and bass_path.is_file()) else None,
             )
             bpm = rc.bpm
             time_signature = rc.time_signature
@@ -477,9 +490,18 @@ class JobRunner:
                 },
             )
         else:
-            # Reuse existing measure chords when reanalyzing from transcription
+            # Reuse existing measure chords and any cached Stage 2 aux artifacts when reanalyzing from transcription
             for m in project.score.measures:
                 chords.extend(m.chords)
+            cand_bass = media_dir / "bass_aux.wav"
+            cand_lead = media_dir / "guitar_lead_aux.wav"
+            cand_env = media_dir / "stem_envelopes.npz"
+            if cand_bass.is_file():
+                bass_path = cand_bass
+            if cand_lead.is_file():
+                lead_aux_path = cand_lead
+            if cand_env.is_file():
+                stem_envelopes_path = cand_env
 
         # Stage 4: Polyphonic Guitar Transcription
         self._emit(
@@ -506,6 +528,8 @@ class JobRunner:
             backend=backend,
             guitar_path=guitar_path,
             full_mix_path=full_mix_path if full_mix_path.is_file() else None,
+            lead_aux_path=lead_aux_path,
+            stem_envelopes_path=stem_envelopes_path,
             prefer_gpu=allow_heavy,
             allow_fallback=is_auto_transcriber,
             warnings=warnings,
@@ -513,7 +537,7 @@ class JobRunner:
         if trans_device.startswith("cuda"):
             device_used = trans_device
 
-        # Stage 5 & 6: Quantization + Capo/Tuning Ranking + Biomechanical Fingering
+        # Stage 5 & 6: Stream Splitting + Capo/Tuning Ranking + Quantization + Biomechanical Fingering
         self._emit(
             job_id=job_id,
             project_id=project_id,
@@ -522,10 +546,22 @@ class JobRunner:
             progress=0.90,
             message="Quantizing rhythms and optimizing guitar fingering & capo",
         )
+        split = split_guitar_streams(
+            raw_notes,
+            beat_anchors,
+            bpm=bpm,
+            mix_classification=mix_classification,
+            time_signature=time_signature,
+        )
+
         is_acoustic = style_hint in (GuitarStyleHint.SOLO_GUITAR, GuitarStyleHint.ACOUSTIC_BAND) or (
             mix_classification == "solo_guitar"
         )
-        capo_candidates = rank_capo_and_tunings(raw_notes, chords, is_acoustic=is_acoustic)
+        capo_candidates = rank_capo_and_tunings(
+            split.main_notes or raw_notes,
+            chords,
+            is_acoustic=is_acoustic,
+        )
         if capo_candidates:
             top = capo_candidates[0]
             setup = InstrumentSetup(
@@ -541,20 +577,36 @@ class JobRunner:
                 fingering_mode=project.score.setup.fingering_mode,
             )
 
-        quantized: GuitarScore = quantize_raw_notes(
-            raw_notes=raw_notes,
-            beat_anchors=beat_anchors,
-            bpm=bpm,
-            chords=chords,
-            setup=setup,
-            time_signature=time_signature,
-            tempo_multiplier=1.0,
-            beat_offset=0,
-        )
-        solved_score: GuitarScore = solve_fingering(quantized, setup)
+        def _build_solved_score(stream_notes: list[RawNoteEvent]) -> GuitarScore:
+            note_timbre: dict[str, float] = {}
+            quantized: GuitarScore = quantize_raw_notes(
+                raw_notes=stream_notes,
+                beat_anchors=beat_anchors,
+                bpm=bpm,
+                chords=chords,
+                setup=setup,
+                time_signature=time_signature,
+                tempo_multiplier=1.0,
+                beat_offset=0,
+                note_timbre_out=note_timbre,
+            )
+            return solve_fingering(quantized, setup, note_timbre=note_timbre)
+
+        main_score = _build_solved_score(split.main_notes)
+        main_name = "Main統合" if split.is_multi_guitar else "Main Guitar"
+        tracks: list[ScoreTrack] = [
+            ScoreTrack(role=TrackRole.MAIN, name=main_name, score=main_score)
+        ]
+        if split.is_multi_guitar:
+            lead_score = _build_solved_score(split.lead_notes)
+            rhythm_score = _build_solved_score(split.rhythm_notes)
+            tracks.append(ScoreTrack(role=TrackRole.LEAD, name="Lead Guitar", score=lead_score))
+            tracks.append(ScoreTrack(role=TrackRole.RHYTHM, name="Rhythm Guitar", score=rhythm_score))
 
         elapsed = round(time.perf_counter() - started_at, 3)
-        project.score = solved_score
+        project.tracks = tracks
+        project.active_track_id = tracks[0].track_id
+        project.score = tracks[0].score
         project.capo_candidates = capo_candidates
         project.raw_notes = raw_notes
         project.warnings = warnings
@@ -586,14 +638,22 @@ class JobRunner:
         backend,
         guitar_path: Path,
         full_mix_path: Path | None,
+        lead_aux_path: Path | None = None,
+        stem_envelopes_path: Path | None = None,
         prefer_gpu: bool,
         allow_fallback: bool,
         warnings: list[str],
     ):
         def _invoke(b):
+            kwargs: dict[str, object] = {"prefer_gpu": prefer_gpu}
             if getattr(b, "supports_full_mix", False) and full_mix_path is not None:
-                return b.transcribe(guitar_path, prefer_gpu=prefer_gpu, full_mix_path=full_mix_path)
-            return b.transcribe(guitar_path, prefer_gpu=prefer_gpu)
+                kwargs["full_mix_path"] = full_mix_path
+            if getattr(b, "supports_aux_stems", False):
+                if lead_aux_path is not None and lead_aux_path.is_file():
+                    kwargs["lead_aux_path"] = lead_aux_path
+                if stem_envelopes_path is not None and stem_envelopes_path.is_file():
+                    kwargs["stem_envelopes_path"] = stem_envelopes_path
+            return b.transcribe(guitar_path, **kwargs)
 
         try:
             raw_notes, trans_device = _invoke(backend)
@@ -604,7 +664,7 @@ class JobRunner:
             warnings.append(
                 f"Transcriber '{backend.id}' failed ({type(exc).__name__}: {exc}); falling back."
             )
-            for fallback_id in ("basic_pitch", "guitar_dsp"):
+            for fallback_id in ("yourmt3", "basic_pitch", "guitar_dsp"):
                 if fallback_id == backend.id:
                     continue
                 fb = get_transcriber(fallback_id, custom_models_dir=self.settings.custom_models_dir)
